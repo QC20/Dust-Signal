@@ -89,6 +89,10 @@ npm run build      # static build in dist/
 
 URL flags: `?seed=123` for a different world, `?density=0..3` for glyph size, `?fps` for a frame counter, `?autostart` to skip the title.
 
+## Deploying
+
+Pushes to `main` build the game with [the Pages workflow](.github/workflows/deploy.yml) and publish `dist/`. For that to be what visitors see, set **Settings → Pages → Build and deployment → Source** to **GitHub Actions**. If it is set to "Deploy from a branch", GitHub publishes the raw repo files instead, and the site shows unstyled HTML because `index.html` points at `/src/main.ts`, which browsers cannot run.
+
 ## Project layout
 
 ```text
