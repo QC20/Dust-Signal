@@ -5,7 +5,8 @@ import { CanvasTexture, NearestFilter, NoColorSpace } from 'three';
 export const CHARSET: string = (() => {
   let s = '';
   for (let c = 32; c < 127; c++) s += String.fromCharCode(c);
-  return s + '·•°≈▪↑';
+  // extras: waypoint markers, objective pips and the weapon wheel
+  return s + '·•°≈▪↑▲▼◆◇■□►◄';
 })();
 
 export const ATLAS_COLS = 16;

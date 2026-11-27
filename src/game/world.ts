@@ -57,6 +57,14 @@ export class World {
   readonly tower: Vector3;
   readonly towerTop: Vector3;
   readonly relays: Vector3[];
+  /** named places, used by spawns, the field guide and the map */
+  readonly sites = {
+    fuel: new Vector3(-42, 0, 47),
+    town: new Vector3(-16, 0, -44),
+    jet: new Vector3(60, 0, -32),
+    ribs: new Vector3(-44, 0, 14),
+    road: new Vector3(-5, 0, 40),
+  };
   terrain!: Mesh;
   water!: Mesh;
   props!: Mesh;
@@ -137,6 +145,7 @@ export class World {
     for (const r of this.relays) r.y = this.heightAt(r.x, r.z) + 0.3;
     this.spawn.y = this.heightAt(this.spawn.x, this.spawn.z);
     this.campfire.y = this.heightAt(this.campfire.x, this.campfire.z);
+    for (const s of Object.values(this.sites)) s.y = this.heightAt(s.x, s.z);
 
     this.buildProps();
     this.props = new Mesh(this.b.build(), worldMaterial(G));
@@ -281,6 +290,11 @@ export class World {
 
   isWater(x: number, z: number) {
     return this.heightAt(x, z) < WATER_H + 0.02;
+  }
+
+  /** On the asphalt of Route 9 (lampreys cannot dig through it). */
+  isRoad(x: number, z: number) {
+    return this.roadInfo(x, z).d < 3.4;
   }
 
   /** Radiation dose rate at a point (rads per second). */

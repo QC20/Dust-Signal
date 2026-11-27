@@ -10,10 +10,31 @@ An isometric post-apocalyptic wasteland game where every pixel on screen is a te
 
 The ash came and the Ashfall Basin went quiet. Five radio relays on the dust band are dark. Reboot each one, reach Tower Nine and hold the transmitter until the whole basin hears it. You have nine minutes before the storm wall arrives.
 
-- Rot hounds and husks roam the basin. They come at you when you make noise, and they come in waves when a relay wakes up.
-- The green lakes reflect the moon and the ruins around them. They are also radioactive. Radiation lowers your maximum health, and iodine brings it back down.
-- Ammo, medkits, iodine and scrap lie around ruins and drop from kills. When the rifle is empty you fight with a pipe.
+- Ten kinds of creature roam the basin, each with its own way of hunting you (see below). They come at you when you make noise, and they come in waves when a relay wakes up.
+- You carry a pipe and a scrap rifle. A semi-automatic Rattle carbine waits in the wreck of the Fallen Jet, and raiders drop theirs when they die. The rifle and the carbine use different rounds.
+- The green lakes reflect the moon and the ruins around them. They are also radioactive. Radiation lowers your maximum health. Iodine and clean water bring it back down, and Rad-Shield pills slow it for a minute.
+- Rounds, medkits, food (beans, jerky, clean water), anti-radiation supplies and scrap lie around ruins and drop from kills. Walk over them to pick them up.
+- A cyan marker, a dotted trail on the ground and the compass always point to the next relay. If you wander for a while without getting closer, the game points the way again.
 - As the storm builds, visibility shrinks, the air fills with blown sand, and more enemies arrive.
+
+### The creatures
+
+| Creature | How it hunts |
+| --- | --- |
+| Rot hound | Fast pack hunter. Bites, then circles while the next bite recharges. |
+| Husk | Slow, heavy swings, soaks up rounds. |
+| Cinder tick | Tiny swarmer in clutches. Zigzags in and leaps the last few meters. |
+| Carrion kite | Flyer. Circles out of reach, then dives through you. |
+| Glow spitter | Keeps its distance and lobs radioactive globs that leave burning puddles. |
+| Gasbag | Waddles up and bursts. The blast sets off other gasbags. |
+| Scav raider | Strafes at range and fires bursts after a visible red sight line. Drops carbines. |
+| Dune lamprey | Swims under the sand, erupts beneath you, and can only be hurt while it is up. It cannot cross the road. |
+| Dust shade | Nearly invisible stalker that leaves footprints, rushes in and melts away. |
+| Wreck brute | Armoured from the front. Roars, then charges in a straight line and stuns itself on walls. |
+
+### Field guide
+
+Press `J` (or the button on the title and pause screens) for the field guide. Every creature, weapon and supply turns on a sand plinth, drawn by the same ASCII renderer as the game, next to its lore and how to beat it. The Basin section flies the camera to each place in the real world. The guide remembers which creatures you have met and how many you have put down.
 
 ![Close combat at the campfire](docs/fight.png)
 
@@ -23,16 +44,19 @@ The ash came and the Ashfall Basin went quiet. Five radio relays on the dust ban
 | --- | --- |
 | `W A S D` / arrows | Move (screen-relative) |
 | `Shift` | Run (uses stamina) |
-| `Space` / left click | Fire toward the cursor, or where you face (with aim assist). Swings the pipe when you are out of ammo |
+| `Space` / left click | Fire toward the cursor, or where you face (with aim assist). Swings the pipe when it is selected |
+| `Q` | Cycle weapons (the wheel over your head shows what is loaded) |
+| `1` `2` `3` | Pick the pipe, rifle or carbine |
 | `E` (hold) | Reboot a relay / transmit from Tower Nine |
 | `M` | Map |
+| `J` | Field guide |
 | `[` `]` | Glyph density (fine, normal, coarse, chunky) |
 | Mouse wheel | Zoom |
 | `N` | Sound on/off |
 | `G` | Toggle shape-matched glyphs |
 | `Esc` / `P` | Pause (`R` restarts) |
 
-On phones and tablets a virtual stick plus fire, interact and run buttons appear.
+On phones and tablets a virtual stick plus fire, interact, run and weapon-swap buttons appear, with `?` for the field guide.
 
 ## How the ASCII look works
 
@@ -96,9 +120,15 @@ Pushes to `main` build the game with [the Pages workflow](.github/workflows/depl
 ## Project layout
 
 ```text
-src/engine/   renderer, shaders, glyph atlas, iso camera, overlay grid, input, procedural audio
-src/game/     world generation, collision, models, game loop and rules, HUD
+src/engine/          renderer, shaders, glyph atlas, iso camera, overlay grid, input, procedural audio
+src/game/content.ts  every creature, weapon, supply and place: stats, balance and lore
+src/game/creatures.ts creature models and their animation
+src/game/enemies.ts  creature behavior, enemy projectiles, toxic puddles, explosions, spawning
+src/game/codex.ts    the field guide
+src/game/            world generation, collision, models, game loop and rules, HUD
 ```
+
+Ammunition, healing and spawn amounts live in `BALANCE` and the creature tables in `src/game/content.ts`.
 
 Everything, including sound, is generated at runtime. There are no image or audio assets.
 

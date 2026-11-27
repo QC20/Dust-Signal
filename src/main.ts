@@ -19,18 +19,15 @@ function store(key: string, value?: string): string | null {
   }
 }
 
-async function loadFonts() {
+function loadFonts() {
   try {
-    await Promise.race([
-      Promise.all([
-        document.fonts.load('500 12px "JetBrains Mono"'),
-        document.fonts.load('600 12px "JetBrains Mono"'),
-        document.fonts.load('700 12px "JetBrains Mono"'),
-      ]),
-      new Promise((r) => setTimeout(r, 2500)),
-    ]);
+    return Promise.all([
+      document.fonts.load('500 12px "JetBrains Mono"'),
+      document.fonts.load('600 12px "JetBrains Mono"'),
+      document.fonts.load('700 12px "JetBrains Mono"'),
+    ]).then(() => true).catch(() => false);
   } catch {
-    /* fall back to the system monospace font */
+    return Promise.resolve(false);
   }
 }
 
@@ -95,12 +92,17 @@ function setupTouch(input: Input, game: Game) {
   hold('t-fire', 'fire');
   hold('t-use', 'use');
   hold('t-run', 'run');
+  $('t-swap').addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    game.cycleWeapon();
+  });
+  $('t-guide').addEventListener('pointerdown', () => game.openGuide());
   $('t-map').addEventListener('pointerdown', () => (game.mapOpen = !game.mapOpen));
   $('t-pause').addEventListener('pointerdown', () => (game.state === 'title' ? game.start() : game.togglePause()));
 }
 
 async function boot() {
-  await loadFonts();
+  const fontsReady = loadFonts();
   const params = new URLSearchParams(location.search);
   const canvas = $('view') as HTMLCanvasElement;
   const renderer = new AsciiRenderer(canvas);
@@ -108,6 +110,9 @@ async function boot() {
   if (!(density >= 0 && density < DENSITIES.length)) density = 1;
   const resize = () => renderer.resize(window.innerWidth, window.innerHeight, density);
   resize();
+  // Font loading is best-effort. Start the game with the system monospace font
+  // and rebuild the glyph atlas if JetBrains Mono becomes available later.
+  void fontsReady.then((loaded) => loaded && resize());
 
   const input = new Input(canvas);
   const sfx = new Sfx();
@@ -135,6 +140,8 @@ async function boot() {
     }
   });
   $('start').addEventListener('click', () => game.start());
+  $('t-guide-open').addEventListener('click', () => game.openGuide());
+  $('p-guide-open').addEventListener('click', () => game.openGuide());
   $('end').addEventListener('pointerdown', () => {
     if (game.state === 'dead' || game.state === 'won') game.restart();
   });

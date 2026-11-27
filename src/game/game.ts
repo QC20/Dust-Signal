@@ -9,32 +9,17 @@ import { clamp, lerp, smoothstep, angleDiff, RNG, vnoise, TAU } from '../engine/
 import { RIPPLE_N, DECAL_N } from '../engine/shaders';
 import { World, PLAY_R } from './world';
 import { Hud } from './hud';
-import {
-  playerModel,
-  huskModel,
-  houndModel,
-  relayModel,
-  pickupMesh,
-  bulletMesh,
-  beaconMesh,
-  HumanoidModel,
-  HoundModel,
-  RelayModel,
-  PickupKind,
-} from './models';
+import { playerModel, relayModel, pickupMesh, bulletMesh, beaconMesh, PlayerModel, RelayModel } from './models';
 import { LOGO, LOGO_WIDTH } from './logo';
+import { ENEMIES, WEAPONS, WEAPON_ORDER, PICKUPS, BALANCE, EnemyKind, WeaponId, AmmoType, PickupKind, PlaceDef, WeaponDef } from './content';
+import { Horde, Enemy, HordeHost } from './enemies';
+import { FieldGuide, GuideHost, GuideTab } from './codex';
 
 export type State = 'title' | 'playing' | 'paused' | 'dead' | 'won';
-type EnemyKind = 'hound' | 'husk';
 
 const STORM_TOTAL = 540;
 const UP = new Vector3(0, 1, 0);
 const CALLSIGNS = ['ASH', 'KESTREL', 'SABLE', 'VESPER', 'JUNO', 'RUST', 'MOTH', 'ODA', 'SENNA', 'TALLOW'];
-
-const STATS: Record<EnemyKind, { hp: number; run: number; walk: number; dmg: number; range: number; cd: number; windup: number; aggro: number; radius: number }> = {
-  hound: { hp: 40, run: 6.3, walk: 1.8, dmg: 7, range: 1.3, cd: 0.9, windup: 0.24, aggro: 14, radius: 0.45 },
-  husk: { hp: 95, run: 3.3, walk: 1.0, dmg: 14, range: 1.6, cd: 1.4, windup: 0.4, aggro: 11, radius: 0.5 },
-};
 
 const COL = {
   white: [0.95, 0.93, 0.86] as RGB,
@@ -49,38 +34,14 @@ const COL = {
   dim: [0.55, 0.53, 0.48] as RGB,
 };
 
-interface Enemy {
-  kind: EnemyKind;
-  pos: Vector3;
-  vel: Vector3;
-  home: Vector3;
-  roam: Vector3;
-  roamT: number;
-  facing: number;
-  hp: number;
-  maxHp: number;
-  aggro: boolean;
-  alertT: number;
-  hitT: number;
-  atkCd: number;
-  windup: number;
-  flash: number;
-  dead: boolean;
-  deadT: number;
-  anim: number;
-  rippleT: number;
-  root: Group;
-  mat: ShaderMaterial;
-  husk?: HumanoidModel;
-  hound?: HoundModel;
-}
-
 interface Bullet {
   pos: Vector3;
   dir: Vector3;
   speed: number;
   life: number;
   dmg: number;
+  pierce: number;
+  hit: Set<Enemy> | null;
   mesh: Mesh;
 }
 
@@ -118,6 +79,35 @@ interface Relay {
   idx: number;
 }
 
+interface Objective {
+  pos: Vector3;
+  key: string;
+  label: string;
+  count: string;
+  short: string;
+  pips: string;
+  hint: string;
+}
+
+/** What the player has learned across runs: who they met, how many they put down. */
+interface Tally {
+  kills: Partial<Record<EnemyKind, number>>;
+  seen: EnemyKind[];
+}
+
+function loadTally(): Tally {
+  try {
+    const raw = localStorage.getItem('dust-signal-tally');
+    if (raw) {
+      const t = JSON.parse(raw);
+      return { kills: t.kills ?? {}, seen: Array.isArray(t.seen) ? t.seen.filter((k: string) => k in ENEMIES) : [] };
+    }
+  } catch {
+    /* private mode or junk */
+  }
+  return { kills: {}, seen: [] };
+}
+
 const RELAY_LINES = [
   'Relay one is breathing. I can hear the basin again. Four to go.',
   'Two up. Something answered on the low band. Probably nothing. Probably.',
@@ -126,13 +116,17 @@ const RELAY_LINES = [
   'That is all five. Come home to Tower Nine and hold the key until the whole basin hears it.',
 ];
 
-export class Game {
+const SCREEN_DIRS = ['up ahead', 'up and to the right', 'to the right', 'down and to the right', 'behind you, down', 'down and to the left', 'to the left', 'up and to the left'];
+
+export class Game implements HordeHost, GuideHost {
   readonly scene = new Scene();
   readonly worldRoot = new Group();
   readonly G = createGlobals();
   readonly cam = new IsoCamera(37, 45);
   readonly world: World;
   readonly hud = new Hud();
+  readonly horde: Horde;
+  readonly guide: FieldGuide;
   state: State = 'title';
   time = 0;
   playT = 0;
@@ -141,6 +135,7 @@ export class Game {
   hurt = 0;
   fade = 0;
   mapOpen = false;
+  relaysOn = 0;
   onDensity: ((delta: number) => void) | null = null;
 
   private rng: RNG;
@@ -153,7 +148,6 @@ export class Game {
     maxHp: 100,
     rads: 0,
     stamina: 100,
-    ammo: 36,
     scrap: 0,
     kills: 0,
     alive: true,
@@ -170,8 +164,22 @@ export class Game {
     anim: 0,
     deadT: 0,
   };
-  private pModel: HumanoidModel;
-  private enemies: Enemy[] = [];
+  private arms = {
+    owned: { pipe: true, rifle: true, carbine: false } as Record<WeaponId, boolean>,
+    ammo: { rifle: BALANCE.rifleStart, carbine: 0 } as Record<AmmoType, number>,
+    cur: 'rifle' as WeaponId,
+    /** seconds left to show the weapon wheel */
+    wheelT: 0,
+    bloom: 0,
+  };
+  private radShield = 0;
+  private help = { trailT: 0, bestD: 1e9, lostT: 0, target: '' };
+  private runSeen = new Set<EnemyKind>();
+  private tally: Tally = loadTally();
+  private sightT = 0;
+  private carbineDropped = false;
+  private guideFrom: State = 'title';
+  private pModel: PlayerModel;
   private bullets: Bullet[] = [];
   private bulletPool: Mesh[] = [];
   private bulletMat: ShaderMaterial;
@@ -180,7 +188,6 @@ export class Game {
   private particles: Particle[] = [];
   private floats: FloatText[] = [];
   private relays: Relay[] = [];
-  private relaysOn = 0;
   private beacon: Mesh;
   private beaconMat: ShaderMaterial;
   private ripples: Vector4[] = Array.from({ length: RIPPLE_N }, () => new Vector4());
@@ -194,7 +201,6 @@ export class Game {
   private muzzle = 0;
   private muzzlePos = new Vector3();
   private flags = new Set<string>();
-  private spawnT = 0;
   private transmit = 0;
   private transmitSpawn = 0;
   private endT = 0;
@@ -203,6 +209,8 @@ export class Game {
   private lightCand: { x: number; y: number; z: number; r: number; c: RGB; i: number; d: number }[] = [];
   private tmp = new Vector3();
   private tmp2 = new Vector3();
+  private tmp3 = new Vector3();
+  private tmpHurt = new Vector3();
   private proj = { x: 0, y: 0, z: 0 };
 
   constructor(
@@ -234,6 +242,10 @@ export class Game {
       this.relays.push({ pos, active: false, progress: 0, model, pulseT: 99, idx });
     });
 
+    this.horde = new Horde(this, this.G, this.worldRoot, seed);
+    this.guide = new FieldGuide(this);
+    this.guide.onClose = () => this.onGuideClosed();
+
     try {
       const saved = localStorage.getItem('dust-signal-callsign');
       this.callsign = saved || this.rng.pick(CALLSIGNS);
@@ -241,6 +253,7 @@ export class Game {
       this.callsign = this.rng.pick(CALLSIGNS);
     }
     this.hud.onRadio = () => this.sfx.radio();
+    this.hud.onTip = (t) => t.cls === 'guide' && this.sfx.toast();
     this.resetRun();
     this.cam.focus.copy(this.world.campfire);
   }
@@ -248,14 +261,14 @@ export class Game {
   // ----------------------------------------------------------------- lifecycle
   private resetRun() {
     const p = this.p;
-    p.pos.copy(this.world.spawn);
+    const W = this.world;
+    p.pos.copy(W.spawn);
     p.vel.set(0, 0, 0);
-    p.facing = Math.atan2(this.world.campfire.x - p.pos.x, this.world.campfire.z - p.pos.z);
+    p.facing = Math.atan2(W.campfire.x - p.pos.x, W.campfire.z - p.pos.z);
     p.hp = 100;
     p.maxHp = 100;
     p.rads = 0;
     p.stamina = 100;
-    p.ammo = 36;
     p.scrap = 0;
     p.kills = 0;
     p.alive = true;
@@ -263,9 +276,18 @@ export class Game {
     p.deadT = 0;
     this.pModel.root.rotation.set(0, p.facing, 0);
     this.pModel.mat.uniforms.uDissolve.value = 0;
+    const A = this.arms;
+    A.owned = { pipe: true, rifle: true, carbine: false };
+    A.ammo = { rifle: BALANCE.rifleStart, carbine: 0 };
+    A.cur = 'rifle';
+    A.wheelT = 0;
+    A.bloom = 0;
+    this.radShield = 0;
+    this.help = { trailT: 0, bestD: 1e9, lostT: 0, target: '' };
+    this.runSeen.clear();
+    this.carbineDropped = false;
 
-    for (const e of this.enemies) this.worldRoot.remove(e.root);
-    this.enemies = [];
+    this.horde.clear();
     for (const b of this.bullets) this.recycleBullet(b);
     this.bullets = [];
     for (const k of this.pickups) this.worldRoot.remove(k.mesh);
@@ -287,33 +309,43 @@ export class Game {
     this.endT = 0;
     this.winPulse = 0;
 
-    // population
-    for (let i = 0; i < 26; i++) {
-      const pt = this.randomSpot(36, PLAY_R - 4, this.world.spawn);
-      if (pt) this.spawnEnemy(this.rng.chance(0.6) ? 'hound' : 'husk', pt.x, pt.z);
-    }
-    const kinds: [PickupKind, number][] = [
-      ['ammo', 16],
-      ['med', 9],
-      ['iodine', 7],
-      ['scrap', 34],
-    ];
-    for (const [kind, n] of kinds) {
+    this.horde.populate(W.spawn);
+
+    // supplies scattered across the basin
+    const sites = [W.sites.fuel, W.sites.jet, W.sites.town];
+    for (const [kind, n] of Object.entries(BALANCE.world) as [PickupKind, number][]) {
       for (let i = 0; i < n; i++) {
         let pt: Vector3 | null = null;
         if (kind === 'iodine') {
-          const l = this.rng.pick(this.world.lakes);
+          const l = this.rng.pick(W.lakes);
           const a = this.rng.range(0, TAU);
           pt = this.validSpot(l.x + Math.cos(a) * l.r * 1.5, l.z + Math.sin(a) * l.r * 1.5);
-        } else if (kind === 'ammo' && i < this.world.relays.length) {
-          const rl = this.world.relays[i];
+        } else if (kind === 'rifleAmmo' && i < W.relays.length) {
+          const rl = W.relays[i];
           pt = this.validSpot(rl.x + this.rng.range(-4, 4), rl.z + this.rng.range(-4, 4));
+        } else if (kind === 'carbineAmmo' && i < sites.length) {
+          const s = sites[i];
+          pt = this.validSpot(s.x + this.rng.range(-6, 6), s.z + this.rng.range(-6, 6));
+        } else if (kind === 'radshield' && W.toxics.length) {
+          const t = this.rng.pick(W.toxics);
+          const a = this.rng.range(0, TAU);
+          pt = this.validSpot(t.x + Math.cos(a) * 2.2, t.z + Math.sin(a) * 2.2);
         }
-        pt = pt ?? this.randomSpot(6, PLAY_R - 4, this.world.spawn);
+        pt = pt ?? this.randomSpot(6, PLAY_R - 4, W.spawn);
         if (pt) this.spawnPickup(kind, pt.x, pt.z);
       }
     }
-    this.spawnPickup('ammo', this.world.spawn.x + 1.6, this.world.spawn.z - 1.4);
+    this.spawnPickup('rifleAmmo', W.spawn.x + 1.6, W.spawn.z - 1.4);
+    this.spawnPickup('beans', W.spawn.x + 2.4, W.spawn.z + 1.2);
+    // the weapons locker in the tail of the fallen jet
+    const jet = W.sites.jet;
+    for (const [dx, dz] of [[4, -5], [-3, -5], [5, 4], [0, -6], [6, 0], [-6, 2]]) {
+      const c = this.validSpot(jet.x + dx, jet.z + dz);
+      if (c) {
+        this.spawnPickup('carbine', c.x, c.z);
+        break;
+      }
+    }
   }
 
   start() {
@@ -333,8 +365,10 @@ export class Game {
     this.hud.show(true);
     this.hud.fadeKeys(false);
     this.hud.clearRadio();
+    this.help.trailT = 12;
     this.hud.radio('TOWER NINE', `…kzzt… anyone on the dust band? ${this.callsign}, is that you? Five relays went dark when the ash came. Wake them and I can throw one signal past the storm wall.`);
-    this.hud.radio('TOWER NINE', 'Nearest relay is on your compass. Hold E on the housing. The things out there love noise, so keep the rifle warm.');
+    this.hud.radio('TOWER NINE', `Nearest relay is on your compass. Hold ${this.k('E')} on the housing. The things out there love noise, so keep the rifle warm.`);
+    this.hud.tip(`Follow the cyan ▼ marker and the dotted trail to the nearest relay. ${this.k('M')} opens the map.`);
   }
 
   restart() {
@@ -353,12 +387,107 @@ export class Game {
     }
   }
 
+  openGuide(tab?: GuideTab, idx?: number) {
+    if (this.guide.isOpen) return;
+    this.guideFrom = this.state;
+    if (this.state === 'playing') {
+      this.state = 'paused';
+      this.sfx.hum(0);
+    }
+    this.mapOpen = false;
+    this.guide.open(tab, idx);
+  }
+
+  private onGuideClosed() {
+    if (this.guideFrom === 'playing' && this.state === 'paused') {
+      this.state = 'playing';
+      this.screen(null);
+    }
+  }
+
   private screen(name: 'title' | 'pause' | 'end' | null) {
     for (const id of ['title', 'pause', 'end']) document.getElementById(id)?.classList.toggle('hidden', id !== name);
   }
 
+  /** Key names in tips, adjusted for touch screens. */
+  private k(key: string) {
+    if (!this.input.touch.active) return key;
+    return ({ E: 'the E button', Q: 'the ⇄ button', J: 'the ? button', M: 'the M button' } as Record<string, string>)[key] ?? key;
+  }
+
+  // ------------------------------------------------------------ host: horde
+  isPlaying() {
+    return this.state === 'playing';
+  }
+  playerPos() {
+    return this.p.pos;
+  }
+  playerVel() {
+    return this.p.vel;
+  }
+  playerAlive() {
+    return this.p.alive;
+  }
+  shake(n: number) {
+    this.cam.addShake(n);
+  }
+
+  // ------------------------------------------------------------ host: guide
+  guideKills() {
+    return this.tally.kills;
+  }
+  guideSeen() {
+    return new Set(this.tally.seen);
+  }
+
+  placeFocus(id: PlaceDef['id']): Vector3 {
+    const W = this.world;
+    switch (id) {
+      case 'basin':
+        return new Vector3(0, W.heightAt(0, -4), -4);
+      case 'camp':
+      case 'storm':
+        return W.campfire.clone();
+      case 'tower':
+        return new Vector3(W.tower.x, W.heightAt(W.tower.x, W.tower.z) + 3, W.tower.z + 3);
+      case 'relay':
+        return (this.relays.find((r) => !r.active) ?? this.relays[0]).pos.clone();
+      case 'lake': {
+        const l = W.lakes[0];
+        return new Vector3(l.x, 0, l.z);
+      }
+      default:
+        return W.sites[id].clone();
+    }
+  }
+
+  renderPlace(place: PlaceDef, cam: IsoCamera) {
+    const G = this.G;
+    const f = cam.focus;
+    G.uTime.value = this.time;
+    G.uPlayer.value.copy(f);
+    G.uStorm.value = place.storm ?? 0;
+    G.uVision.value = Math.max(30, cam.halfH * 2.6);
+    this.applyLights(f, false);
+    for (const e of this.horde.enemies) e.model.root.visible = !e.dead && Math.hypot(e.pos.x - f.x, e.pos.z - f.z) < 50 && !(e.kind === 'lamprey' && e.alt < 0.02);
+    this.r.render({
+      scene: this.scene,
+      worldRoot: this.worldRoot,
+      water: this.world.water,
+      camera: cam,
+      globals: G,
+      time: this.time,
+      ripples: this.ripples,
+      decals: this.decals,
+      storm: place.storm ?? 0,
+      wind: this.wind,
+      hurt: 0,
+      fade: 1,
+    });
+  }
+
   // ------------------------------------------------------------------- spawns
-  private validSpot(x: number, z: number): Vector3 | null {
+  validSpot(x: number, z: number): Vector3 | null {
     if (Math.hypot(x, z) > PLAY_R - 3) return null;
     if (this.world.isWater(x, z)) return null;
     if (this.world.colliders.query(x, z, 1.2).length > 0) {
@@ -372,7 +501,7 @@ export class Game {
     return new Vector3(x, this.world.heightAt(x, z), z);
   }
 
-  private randomSpot(minD: number, maxD: number, from: Vector3): Vector3 | null {
+  randomSpot(minD: number, maxD: number, from: Vector3): Vector3 | null {
     for (let i = 0; i < 30; i++) {
       const a = this.rng.range(0, TAU);
       const d = this.rng.range(minD, maxD);
@@ -384,49 +513,7 @@ export class Game {
     return null;
   }
 
-  private spawnEnemy(kind: EnemyKind, x: number, z: number, aggro = false): Enemy {
-    const s = STATS[kind];
-    const seed = this.rng.int(1, 9999);
-    const e: Enemy = {
-      kind,
-      pos: new Vector3(x, this.world.heightAt(x, z), z),
-      vel: new Vector3(),
-      home: new Vector3(x, 0, z),
-      roam: new Vector3(x, 0, z),
-      roamT: 0,
-      facing: this.rng.range(0, TAU),
-      hp: s.hp,
-      maxHp: s.hp,
-      aggro,
-      alertT: aggro ? 0.8 : 0,
-      hitT: 0,
-      atkCd: 1,
-      windup: 0,
-      flash: 0,
-      dead: false,
-      deadT: 0,
-      anim: this.rng.range(0, 10),
-      rippleT: 0,
-      root: new Group(),
-      mat: null as unknown as ShaderMaterial,
-    };
-    if (kind === 'hound') {
-      e.hound = houndModel(this.G, seed);
-      e.root = e.hound.root;
-      e.mat = e.hound.mat;
-    } else {
-      e.husk = huskModel(this.G, seed);
-      e.root = e.husk.root;
-      e.mat = e.husk.mat;
-      e.root.scale.setScalar(this.rng.range(0.95, 1.15));
-    }
-    e.root.position.copy(e.pos);
-    this.worldRoot.add(e.root);
-    this.enemies.push(e);
-    return e;
-  }
-
-  private spawnPickup(kind: PickupKind, x: number, z: number) {
+  spawnPickup(kind: PickupKind, x: number, z: number) {
     const mesh = pickupMesh(this.pickupMat, kind);
     const pos = new Vector3(x, this.world.heightAt(x, z), z);
     mesh.position.copy(pos);
@@ -434,14 +521,20 @@ export class Game {
     this.pickups.push({ kind, pos, mesh, t: this.rng.range(0, 10) });
   }
 
-  private spawnBullet(origin: Vector3, dir: Vector3, speed: number, dmg: number) {
+  private dropNear(kind: PickupKind, x: number, z: number) {
+    const a = Math.random() * TAU;
+    const s = this.validSpot(x + Math.cos(a) * 0.9, z + Math.sin(a) * 0.9) ?? new Vector3(x, 0, z);
+    this.spawnPickup(kind, s.x, s.z);
+  }
+
+  private spawnBullet(origin: Vector3, dir: Vector3, speed: number, dmg: number, pierce: number) {
     // Tracers are drawn as glyph streaks in the overlay; the mesh only shows up in water reflections.
     const mesh = this.bulletPool.pop() ?? bulletMesh(this.bulletMat);
     mesh.position.copy(origin);
     mesh.rotation.set(0, Math.atan2(dir.x, dir.z), 0);
     mesh.visible = false;
     if (!mesh.parent) this.worldRoot.add(mesh);
-    this.bullets.push({ pos: origin.clone(), dir: dir.clone(), speed, life: 0.7, dmg, mesh });
+    this.bullets.push({ pos: origin.clone(), dir: dir.clone(), speed, life: 0.7, dmg, pierce, hit: null, mesh });
   }
 
   private recycleBullet(b: Bullet) {
@@ -449,7 +542,7 @@ export class Game {
     this.bulletPool.push(b.mesh);
   }
 
-  private burst(pos: Vector3, n: number, chars: string, col: RGB, speed: number, up: number, life: number, grav = 9) {
+  burst(pos: Vector3, n: number, chars: string, col: RGB, speed: number, up: number, life: number, grav = 9) {
     for (let i = 0; i < n; i++) {
       const a = Math.random() * TAU;
       const s = speed * (0.3 + Math.random() * 0.7);
@@ -465,22 +558,27 @@ export class Game {
     }
   }
 
-  private floatText(pos: Vector3, text: string, col: RGB) {
+  floatText(pos: Vector3, text: string, col: RGB) {
     this.floats.push({ pos: pos.clone(), text, col, life: 0.9, max: 0.9 });
   }
 
-  private ripple(x: number, z: number, strength = 1) {
+  ripple(x: number, z: number, strength = 1) {
     this.ripples[this.rippleIdx].set(x, z, this.time, strength);
     this.rippleIdx = (this.rippleIdx + 1) % RIPPLE_N;
   }
 
-  private footprint(x: number, z: number) {
+  footprint(x: number, z: number) {
     this.decals[this.footIdx].set(x, z, 0, 1);
     this.footIdx = (this.footIdx + 1) % 30;
   }
 
-  private bloodDecal(x: number, z: number, size: number) {
+  bloodDecal(x: number, z: number, size: number) {
     this.decals[30 + this.bloodIdx].set(x, z, 1, size);
+    this.bloodIdx = (this.bloodIdx + 1) % (DECAL_N - 30);
+  }
+
+  scorch(x: number, z: number, size: number) {
+    this.decals[30 + this.bloodIdx].set(x, z, 2, size);
     this.bloodIdx = (this.bloodIdx + 1) % (DECAL_N - 30);
   }
 
@@ -506,12 +604,25 @@ export class Game {
       this.r.shapeAmt = this.r.shapeAmt > 0 ? 0 : 1;
       this.setText('p-shape', this.r.shapeAmt > 0 ? 'ON' : 'OFF');
     }
+    // the fade-in runs in every state, so ?autostart does not leave the screen black
+    this.fade = Math.min(1, this.fade + dt * 0.6);
+
+    if (this.guide.isOpen) {
+      this.guide.update(dt);
+      this.sfx.update(this.time, 0, 0, dt);
+      inp.endFrame();
+      return;
+    }
     if (inp.wheel) this.cam.zoom(inp.wheel * 0.08);
+    if (inp.wasPressed('KeyJ') && this.state !== 'dead' && this.state !== 'won') {
+      this.openGuide();
+      inp.endFrame();
+      return;
+    }
 
     switch (this.state) {
       case 'title':
         if (inp.wasPressed('Enter', 'NumpadEnter')) this.start();
-        this.fade = Math.min(1, this.fade + dt * 0.6);
         this.animatePlayer(dt);
         this.updatePickups(dt);
         this.updateParticles(dt);
@@ -558,13 +669,15 @@ export class Game {
     this.updatePlayer(dt);
     this.simulateWorld(dt);
     this.updateRelays(dt);
-    this.updateSpawner(dt);
+    this.horde.ambient(dt);
     this.updateRadioScript();
+    this.updateHelp(dt);
+    this.updateSightings(dt);
   }
 
   /** Things that keep moving even after death / victory. */
   private simulateWorld(dt: number) {
-    this.updateEnemies(dt);
+    this.horde.update(dt);
     this.updateBullets(dt);
     this.updatePickups(dt);
     this.updateParticles(dt);
@@ -603,19 +716,43 @@ export class Game {
       const gy = (r.viewH / r.dpr - inp.mouseY) * r.dpr + (r.rows * r.cellPxH - r.viewH) / 2;
       const nx = (gx / (r.cols * r.cellPxW)) * 2 - 1;
       const ny = (gy / (r.rows * r.cellPxH)) * 2 - 1;
+      // a creature drawn under the cursor wins: clicking a tick's body should hit the tick,
+      // even though the cursor ray meets the bullet plane a metre in front of it
+      const v = this.tmp3;
+      let snap: Enemy | null = null;
+      let bd = 3.2;
+      for (const e of this.horde.enemies) {
+        if (!this.horde.targetable(e) || (e.kind === 'shade' && e.cloak > 0.6)) continue;
+        const mid = e.kind === 'kite' ? e.alt : e.kind === 'tick' ? 0.3 : e.s.height * 0.5;
+        v.set(e.pos.x, e.pos.y + mid, e.pos.z).project(this.cam.cam);
+        // distance from the cursor in cell widths, minus a bit for big bodies
+        const score = Math.hypot(((v.x - nx) * r.cols) / 2, (((v.y - ny) * r.rows) / 2) * (r.cellPxH / r.cellPxW)) - e.s.hitR * 2;
+        if (score < bd) {
+          bd = score;
+          snap = e;
+        }
+      }
+      if (snap) {
+        const c = this.horde.hitCenter(snap, this.tmp2);
+        out.set(c.x - p.pos.x, 0, c.z - p.pos.z);
+        if (out.lengthSq() > 0.01) return out.normalize();
+      }
       this.cam.ndcToGround(nx, ny, p.pos.y + 1.1, this.tmp2);
       out.set(this.tmp2.x - p.pos.x, 0, this.tmp2.z - p.pos.z);
       if (out.lengthSq() > 0.01) return out.normalize();
     }
     out.set(Math.sin(p.facing), 0, Math.cos(p.facing));
     // aim assist toward the closest enemy in a forward cone
-    let best: Enemy | null = null;
+    let found = false;
     let bestScore = 1e9;
+    const best = this.tmp3;
+    const c = new Vector3();
     const touch = inp.touch.active;
-    for (const e of this.enemies) {
-      if (e.dead) continue;
-      const dx = e.pos.x - p.pos.x;
-      const dz = e.pos.z - p.pos.z;
+    for (const e of this.horde.enemies) {
+      if (!this.horde.targetable(e) || (e.kind === 'shade' && e.cloak > 0.6)) continue;
+      this.horde.hitCenter(e, c);
+      const dx = c.x - p.pos.x;
+      const dz = c.z - p.pos.z;
       const d = Math.hypot(dx, dz);
       if (d > 22) continue;
       const ang = Math.abs(angleDiff(p.facing, Math.atan2(dx, dz)));
@@ -623,22 +760,29 @@ export class Game {
       const score = d + ang * 12;
       if (score < bestScore) {
         bestScore = score;
-        best = e;
+        best.copy(c);
+        found = true;
       }
     }
-    if (best) out.set(best.pos.x - p.pos.x, 0, best.pos.z - p.pos.z).normalize();
+    if (found) out.set(best.x - p.pos.x, 0, best.z - p.pos.z).normalize();
     return out;
   }
 
   private updatePlayer(dt: number) {
     const p = this.p;
     const inp = this.input;
+    const A = this.arms;
     if (!p.alive) return;
     p.fireCd -= dt;
     p.meleeCd -= dt;
     p.invuln -= dt;
     p.swingT = Math.max(0, p.swingT - dt);
     p.recoil = Math.max(0, p.recoil - dt * 8);
+    A.wheelT = Math.max(0, A.wheelT - dt);
+
+    // weapons: Q cycles, 1 2 3 pick one
+    if (inp.wasPressed('KeyQ')) this.cycleWeapon();
+    WEAPON_ORDER.forEach((id, i) => inp.wasPressed(`Digit${i + 1}`, `Numpad${i + 1}`) && this.selectWeapon(id));
 
     const [mx, my] = inp.move();
     const wish = this.tmp.set(0, 0, 0).addScaledVector(this.cam.groundRight, mx).addScaledVector(this.cam.groundFwd, my);
@@ -699,19 +843,18 @@ export class Game {
     const firing = inp.isDown('Space') || inp.mouseDown || inp.touch.fire;
     if (inp.usingMouseAim() || firing) p.facing = Math.atan2(aim.x, aim.z);
     else if (moving) p.facing += angleDiff(p.facing, Math.atan2(wish.x, wish.z)) * Math.min(1, dt * 14);
+    A.bloom = Math.max(0, A.bloom - dt * (firing ? 0.02 : 0.3));
 
-    if (firing && p.fireCd <= 0) {
-      if (p.ammo > 0) this.fire(aim);
-      else this.melee(aim);
-    }
+    if (firing && p.fireCd <= 0) this.pullTrigger(aim);
 
     // slow recovery when out of combat
     this.sinceHurt += dt;
     if (this.sinceHurt > 6 && p.hp < p.maxHp * 0.7) p.hp = Math.min(p.maxHp * 0.7, p.hp + dt * 1.5);
 
     // radiation
+    this.radShield = Math.max(0, this.radShield - dt);
     const dose = this.world.radAt(p.pos.x, p.pos.z);
-    p.rads = clamp(p.rads + dose * dt - 0.15 * dt, 0, 100);
+    p.rads = clamp(p.rads + dose * dt * (this.radShield > 0 ? 0.25 : 1) - 0.15 * dt, 0, 100);
     p.maxHp = clamp(100 - p.rads * 0.55, 40, 100);
     if (p.hp > p.maxHp) p.hp = Math.max(p.maxHp, p.hp - dt * 6);
     if (p.rads >= 99) {
@@ -719,47 +862,107 @@ export class Game {
       if (p.hp <= 0) this.die('RADIATION');
     }
     if (dose > 3 && this.once('water')) this.hud.radio('TOWER NINE', 'Get out of the green water. That geiger clicking is not decoration.');
-    if (p.hp < 35 && this.once('lowhp')) this.hud.radio('TOWER NINE', `You sound bad, ${this.callsign}. Medkits are the white boxes with the red cross. Do not be proud.`);
+    if (p.hp < 35 && this.once('lowhp')) this.hud.radio('TOWER NINE', `You sound bad, ${this.callsign}. Eat something. Medkits are the white boxes with the red cross. Do not be proud.`);
   }
 
-  private fire(dir: Vector3) {
+  // ------------------------------------------------------------------- weapons
+  cycleWeapon() {
+    if (this.state !== 'playing') return;
+    const order = WEAPON_ORDER.filter((w) => this.arms.owned[w]);
+    const i = order.indexOf(this.arms.cur);
+    this.selectWeapon(order[(i + 1) % order.length]);
+  }
+
+  private selectWeapon(id: WeaponId) {
+    const A = this.arms;
+    A.wheelT = 1.7;
+    if (!A.owned[id]) {
+      this.sfx.empty();
+      return;
+    }
+    if (id === A.cur) return;
+    A.cur = id;
+    A.bloom = 0;
+    this.sfx.swap();
+    this.p.fireCd = Math.max(this.p.fireCd, 0.22);
+  }
+
+  /** The other gun with rounds in it, or the pipe. */
+  private bestLoaded(): WeaponId {
+    const A = this.arms;
+    for (const id of ['carbine', 'rifle'] as WeaponId[]) {
+      const w = WEAPONS[id];
+      if (id !== A.cur && A.owned[id] && w.ammo && A.ammo[w.ammo] > 0) return id;
+    }
+    return 'pipe';
+  }
+
+  private pullTrigger(aim: Vector3) {
+    const A = this.arms;
+    const w = WEAPONS[A.cur];
+    if (!w.ammo) {
+      this.melee(aim);
+      return;
+    }
+    if (A.ammo[w.ammo] > 0) {
+      this.fire(w, aim);
+      return;
+    }
+    // dry: click, then reach for something that works
+    this.sfx.empty();
+    this.p.fireCd = 0.3;
+    const next = this.bestLoaded();
+    this.selectWeapon(next);
+    if (this.once(`dry-${w.id}`)) this.hud.tip(`${w.name} is empty. ${this.k('Q')} swaps weapons, and the pipe never runs dry.`);
+    if (next === 'pipe' && this.once('empty')) this.hud.radio('TOWER NINE', 'Out of rounds? The pipe still works. Get close and swing.');
+  }
+
+  private fire(w: WeaponDef, dir: Vector3) {
     const p = this.p;
-    p.ammo--;
-    p.fireCd = 0.16;
+    const A = this.arms;
+    const ammo = w.ammo!;
+    A.ammo[ammo]--;
+    p.fireCd = w.fireCd;
     p.recoil = 1;
-    const d = dir.clone().applyAxisAngle(UP, (Math.random() - 0.5) * 0.05).normalize();
+    const spread = w.spread + A.bloom;
+    A.bloom = Math.min(0.09, A.bloom + w.bloom);
+    const d = dir.clone().applyAxisAngle(UP, (Math.random() - 0.5) * spread * 2).normalize();
     p.facing = Math.atan2(d.x, d.z);
     const origin = p.pos.clone().addScaledVector(d, 0.85);
     origin.y += 1.1;
-    this.spawnBullet(origin, d, 48, 30 + Math.random() * 10);
+    this.spawnBullet(origin, d, w.speed, w.dmg[0] + Math.random() * (w.dmg[1] - w.dmg[0]), w.pierce);
     this.muzzle = 0.07;
     this.muzzlePos.copy(origin);
-    this.burst(origin, 3, '*+\'', COL.spark, 3, 1, 0.18, 0);
-    this.cam.addShake(0.35);
-    this.sfx.shot();
-    for (const e of this.enemies) if (!e.dead && !e.aggro && e.pos.distanceTo(p.pos) < 26) this.alert(e);
-    if (p.ammo === 0 && this.once('empty')) this.hud.radio('TOWER NINE', 'Out of rounds? The pipe on your back still works. Get close and swing.');
+    this.burst(origin, 3, "*+'", COL.spark, 3, 1, 0.18, 0);
+    this.cam.addShake(w.shake);
+    if (w.id === 'carbine') this.sfx.shotLight();
+    else this.sfx.shot();
+    this.horde.alertAround(p.pos, w.noise);
+    if (ammo === 'rifle' && A.ammo.rifle === 6 && this.once('tip-low')) this.hud.tip(`Rifle rounds running low. ${this.k('Q')} swaps weapons. Rounds drop from kills and lie near the relays.`);
   }
 
   private melee(dir: Vector3) {
     const p = this.p;
     if (p.meleeCd > 0) return;
-    p.meleeCd = 0.5;
-    p.fireCd = 0.5;
+    const w = WEAPONS.pipe;
+    p.meleeCd = w.fireCd;
+    p.fireCd = w.fireCd;
     p.swingT = 0.25;
     this.sfx.swing();
     const fx = p.pos.x + dir.x * 1.2;
     const fz = p.pos.z + dir.z * 1.2;
     this.burst(new Vector3(fx, p.pos.y + 1, fz), 3, '-~', COL.white, 2, 0.5, 0.2, 0);
-    for (const e of this.enemies) {
-      if (e.dead) continue;
+    const fa = Math.atan2(dir.x, dir.z);
+    for (const e of this.horde.enemies) {
+      if (!this.horde.targetable(e) || (e.kind === 'kite' && e.alt > 1.9)) continue;
       const dx = e.pos.x - p.pos.x;
       const dz = e.pos.z - p.pos.z;
       const d = Math.hypot(dx, dz);
-      if (d > 2.2) continue;
-      if (Math.abs(angleDiff(Math.atan2(dir.x, dir.z), Math.atan2(dx, dz))) > 1.2) continue;
-      this.damageEnemy(e, 26, this.tmp2.set(dx, 0, dz).normalize());
+      if (d > 2.2 + e.s.hitR * 0.5) continue;
+      if (Math.abs(angleDiff(fa, Math.atan2(dx, dz))) > 1.2) continue;
+      this.horde.damage(e, w.dmg[0] + Math.random() * (w.dmg[1] - w.dmg[0]), this.tmp2.set(dx, 0, dz).normalize(), 'melee');
     }
+    this.horde.alertAround(p.pos, w.noise);
   }
 
   private die(cause: string) {
@@ -777,27 +980,83 @@ export class Game {
     this.bloodDecal(p.pos.x, p.pos.z, 2);
   }
 
-  private hurtPlayer(dmg: number, from: Vector3, cause: string) {
+  hurtPlayer(dmg: number, from: Vector3, cause: string, rads = 0, knock = 6) {
     const p = this.p;
     if (!p.alive || p.invuln > 0) return;
     this.sinceHurt = 0;
     if (!this.god) p.hp -= dmg;
+    if (rads > 0) p.rads = clamp(p.rads + rads * (this.radShield > 0 ? 0.25 : 1), 0, 100);
     p.invuln = 0.25;
     this.hurt = 1;
     this.cam.addShake(0.9);
     this.sfx.hurt();
-    const away = this.tmp2.set(p.pos.x - from.x, 0, p.pos.z - from.z).normalize();
-    p.vel.addScaledVector(away, 6);
-    this.burst(p.pos.clone().setY(p.pos.y + 1.2), 6, ';,.\'', COL.blood, 2.5, 2.5, 0.6);
+    const away = this.tmpHurt.set(p.pos.x - from.x, 0, p.pos.z - from.z);
+    if (away.lengthSq() < 1e-6) away.set(0, 0, 1);
+    p.vel.addScaledVector(away.normalize(), knock);
+    this.burst(p.pos.clone().setY(p.pos.y + 1.2), 6, ";,.'", COL.blood, 2.5, 2.5, 0.6);
     this.floatText(p.pos.clone().setY(p.pos.y + 2.2), `-${Math.round(dmg)}`, COL.red);
     if (p.hp <= 0) this.die(cause);
+  }
+
+  poisonPlayer(rads: number, hp: number) {
+    const p = this.p;
+    if (!p.alive) return;
+    p.rads = clamp(p.rads + rads * (this.radShield > 0 ? 0.25 : 1), 0, 100);
+    if (!this.god) p.hp -= hp;
+    this.hurt = Math.max(this.hurt, 0.35);
+    this.sinceHurt = 0;
+    if (p.hp <= 0) this.die('THE GREEN');
+  }
+
+  onPuddle() {
+    if (this.once('puddle')) this.hud.radio('TOWER NINE', 'Out of the green puddle. That stuff cooks you from the boots up.');
+  }
+
+  onKill(e: Enemy) {
+    this.p.kills++;
+    const t = this.tally;
+    t.kills[e.kind] = (t.kills[e.kind] ?? 0) + 1;
+    this.saveTally();
+    const { x, z } = e.pos;
+    if (e.kind === 'raider' && !this.arms.owned.carbine && !this.carbineDropped) {
+      // dead raiders give up their guns
+      this.carbineDropped = true;
+      this.dropNear('carbine', x, z);
+    } else if (e.kind === 'brute') {
+      this.dropNear('med', x, z);
+      this.dropNear('rifleAmmo', x, z);
+      this.dropNear(this.arms.owned.carbine ? 'carbineAmmo' : 'beans', x, z);
+      this.dropNear('scrap', x, z);
+    } else {
+      const roll = Math.random();
+      let acc = 0;
+      for (const [kind, chance] of e.def.drops) {
+        acc += chance;
+        if (roll < acc) {
+          this.dropNear(kind, x, z);
+          break;
+        }
+      }
+    }
+    if (this.once('firstkill')) this.hud.radio('TOWER NINE', 'Heard that. Good. They come in packs when the static rises, so watch your back.');
+  }
+
+  private saveTally() {
+    try {
+      localStorage.setItem('dust-signal-tally', JSON.stringify(this.tally));
+    } catch {
+      /* private mode */
+    }
   }
 
   private animatePlayer(dt: number) {
     const p = this.p;
     const m = this.pModel;
+    const A = this.arms;
     m.root.position.copy(p.pos);
     if (p.inWater) m.root.position.y = Math.max(p.pos.y, WATER_H - 0.55);
+    for (const id of WEAPON_ORDER) m.held[id].visible = id === A.cur;
+    m.pipeBack.visible = A.cur !== 'pipe';
     if (!p.alive) {
       p.deadT += dt;
       m.root.rotation.z = Math.min(Math.PI / 2, p.deadT * 4) * 0.95;
@@ -811,199 +1070,11 @@ export class Game {
     m.legR.rotation.x = -sw;
     m.body.position.y = Math.abs(Math.sin(p.anim)) * 0.04 * Math.min(1, speed / 3);
     m.body.position.z = -p.recoil * 0.06;
-    m.armR.rotation.x = p.swingT > 0 ? -2.4 + (0.25 - p.swingT) * 12 : -1.1 - p.recoil * 0.3;
-    m.armL.rotation.x = -0.9 - p.recoil * 0.2;
+    const pipe = A.cur === 'pipe';
+    m.armR.rotation.x = p.swingT > 0 ? -2.4 + (0.25 - p.swingT) * 12 : pipe ? -0.55 - sw * 0.3 : -1.1 - p.recoil * 0.3;
+    m.armL.rotation.x = pipe ? -0.3 + sw * 0.4 : -0.9 - p.recoil * 0.2;
     m.mat.uniforms.uFlash.value = p.invuln > 0.12 ? 0.6 : 0;
-    if (m.tip) (m.tip.material as ShaderMaterial).uniforms.uEmitBoost.value = 0.6 + 0.8 * (Math.sin(this.time * 6) > 0.6 ? 1 : 0);
-  }
-
-  // ------------------------------------------------------------------- enemies
-  private alert(e: Enemy) {
-    if (e.aggro || e.dead) return;
-    e.aggro = true;
-    e.alertT = 0.9;
-    if (Math.random() < 0.6) this.sfx.growl(e.kind === 'hound' ? 1.4 : 0.8);
-  }
-
-  private damageEnemy(e: Enemy, dmg: number, dir: Vector3) {
-    if (e.dead) return;
-    e.hp -= dmg;
-    e.flash = 0.12;
-    e.hitT = 2;
-    e.vel.addScaledVector(dir, e.kind === 'hound' ? 6 : 2.5);
-    this.alert(e);
-    const at = e.pos.clone().setY(e.pos.y + (e.kind === 'hound' ? 0.8 : 1.3));
-    this.burst(at, 5, ';,.', COL.blood, 2.5, 2, 0.55);
-    this.floatText(at.setY(at.y + 0.9), `${Math.round(dmg)}`, COL.gold);
-    this.sfx.hit();
-    if (e.hp <= 0) this.killEnemy(e);
-  }
-
-  private killEnemy(e: Enemy) {
-    e.dead = true;
-    e.deadT = 0;
-    this.p.kills++;
-    this.sfx.kill();
-    this.bloodDecal(e.pos.x, e.pos.z, e.kind === 'hound' ? 1 : 1.6);
-    this.burst(e.pos.clone().setY(e.pos.y + 0.8), 10, ';,.:', COL.blood, 3, 3, 0.8);
-    const roll = Math.random();
-    if (roll < 0.3) this.spawnPickup('ammo', e.pos.x, e.pos.z);
-    else if (roll < 0.4) this.spawnPickup('med', e.pos.x, e.pos.z);
-    else if (roll < 0.75) this.spawnPickup('scrap', e.pos.x, e.pos.z);
-    if (this.once('firstkill')) this.hud.radio('TOWER NINE', 'Heard that. Good. They come in packs when the static rises, so watch your back.');
-  }
-
-  private updateEnemies(dt: number) {
-    const p = this.p;
-    const diff = 1 + this.relaysOn * 0.05 + this.storm * 0.12;
-    for (let i = this.enemies.length - 1; i >= 0; i--) {
-      const e = this.enemies[i];
-      const s = STATS[e.kind];
-      e.flash = Math.max(0, e.flash - dt);
-      e.hitT = Math.max(0, e.hitT - dt);
-      e.alertT = Math.max(0, e.alertT - dt);
-      e.mat.uniforms.uFlash.value = e.flash > 0 ? 0.85 : 0;
-      if (e.dead) {
-        e.deadT += dt;
-        e.root.rotation.z = Math.min(Math.PI / 2, e.deadT * 5);
-        e.root.position.y = e.pos.y - Math.max(0, e.deadT - 1.5) * 0.4;
-        e.mat.uniforms.uDissolve.value = smoothstep(1.2, 3.2, e.deadT);
-        if (e.deadT > 3.4) {
-          this.worldRoot.remove(e.root);
-          this.enemies.splice(i, 1);
-        }
-        continue;
-      }
-      const dx = p.pos.x - e.pos.x;
-      const dz = p.pos.z - e.pos.z;
-      const d = Math.hypot(dx, dz);
-      const canSee = p.alive && this.state === 'playing';
-      if (!e.aggro && canSee && d < s.aggro * (1 - this.storm * 0.25)) this.alert(e);
-      if (e.aggro && (d > 42 || !p.alive)) e.aggro = false;
-
-      let tx = 0;
-      let tz = 0;
-      let spd = s.walk;
-      if (e.aggro) {
-        tx = dx / (d || 1);
-        tz = dz / (d || 1);
-        spd = s.run * diff;
-        if (e.kind === 'hound' && e.atkCd > 0.2 && d < 4) {
-          // circle while the bite recharges
-          const side = e.anim % 2 > 1 ? 1 : -1;
-          tx = tx * 0.2 - tz * side;
-          tz = tz * 0.2 + (dx / (d || 1)) * side;
-        }
-        if (d < s.range * 0.8) spd = 0.5;
-      } else {
-        e.roamT -= dt;
-        if (e.roamT <= 0 || Math.hypot(e.roam.x - e.pos.x, e.roam.z - e.pos.z) < 1) {
-          e.roamT = this.rng.range(3, 8);
-          const a = this.rng.range(0, TAU);
-          e.roam.set(e.home.x + Math.cos(a) * 10, 0, e.home.z + Math.sin(a) * 10);
-        }
-        const rx = e.roam.x - e.pos.x;
-        const rz = e.roam.z - e.pos.z;
-        const rl = Math.hypot(rx, rz) || 1;
-        tx = rx / rl;
-        tz = rz / rl;
-        if (e.roamT > 5) spd = 0;
-      }
-      // separation
-      for (const o of this.enemies) {
-        if (o === e || o.dead) continue;
-        const sx = e.pos.x - o.pos.x;
-        const sz = e.pos.z - o.pos.z;
-        const sd = sx * sx + sz * sz;
-        if (sd < 1.6 && sd > 1e-4) {
-          const f = (1.6 - sd) / 1.6;
-          tx += (sx / Math.sqrt(sd)) * f * 1.5;
-          tz += (sz / Math.sqrt(sd)) * f * 1.5;
-        }
-      }
-      const inWater = this.world.isWater(e.pos.x, e.pos.z);
-      if (inWater) spd *= 0.6;
-      const k = 1 - Math.exp(-8 * dt);
-      e.vel.x += (tx * spd - e.vel.x) * k;
-      e.vel.z += (tz * spd - e.vel.z) * k;
-      e.pos.x += e.vel.x * dt;
-      e.pos.z += e.vel.z * dt;
-      this.world.colliders.resolve(e.pos, s.radius);
-      const R = Math.hypot(e.pos.x, e.pos.z);
-      if (R > PLAY_R) {
-        e.pos.x *= PLAY_R / R;
-        e.pos.z *= PLAY_R / R;
-      }
-      e.pos.y = this.world.heightAt(e.pos.x, e.pos.z);
-      const v = Math.hypot(e.vel.x, e.vel.z);
-      if (e.aggro) e.facing += angleDiff(e.facing, Math.atan2(dx, dz)) * Math.min(1, dt * 10);
-      else if (v > 0.2) e.facing += angleDiff(e.facing, Math.atan2(e.vel.x, e.vel.z)) * Math.min(1, dt * 6);
-      e.anim += v * dt * (e.kind === 'hound' ? 2.6 : 3.2);
-      if (inWater && v > 0.5) {
-        e.rippleT -= dt;
-        if (e.rippleT <= 0) {
-          e.rippleT = 0.45;
-          this.ripple(e.pos.x, e.pos.z, 0.6);
-        }
-      }
-
-      // attack
-      e.atkCd -= dt;
-      if (e.windup > 0) {
-        e.windup -= dt;
-        if (e.windup <= 0) {
-          e.atkCd = s.cd;
-          if (d < s.range + 0.5 && p.alive) this.hurtPlayer(s.dmg * (0.9 + Math.random() * 0.2), e.pos, e.kind === 'hound' ? 'A ROT HOUND' : 'A HUSK');
-        }
-      } else if (e.aggro && d < s.range && e.atkCd <= 0 && p.alive) {
-        e.windup = s.windup;
-      }
-
-      // pose
-      e.root.position.copy(e.pos);
-      e.root.rotation.set(0, e.facing, 0);
-      const lunge = e.windup > 0 ? 1 - e.windup / s.windup : 0;
-      if (e.hound) {
-        const sw = Math.sin(e.anim * 2.2) * Math.min(1, v / 3) * 0.8;
-        e.hound.legs[0].rotation.x = sw;
-        e.hound.legs[3].rotation.x = sw;
-        e.hound.legs[1].rotation.x = -sw;
-        e.hound.legs[2].rotation.x = -sw;
-        e.hound.body.position.z = lunge * 0.45;
-        e.hound.body.rotation.x = -lunge * 0.25 + Math.sin(e.anim * 4.4) * 0.03;
-      } else if (e.husk) {
-        const sw = Math.sin(e.anim * 2) * Math.min(1, v / 2) * 0.6;
-        e.husk.legL.rotation.x = sw;
-        e.husk.legR.rotation.x = -sw;
-        e.husk.armL.rotation.x = e.aggro ? -1.2 - lunge * 1.2 : -sw * 0.5;
-        e.husk.armR.rotation.x = e.aggro ? -1.0 - lunge * 1.4 : sw * 0.5;
-        e.husk.body.rotation.x = lunge * 0.3;
-      }
-
-      // despawn calm, far away enemies so the spawner can recycle them near the action
-      if (!e.aggro && d > 75) {
-        this.worldRoot.remove(e.root);
-        this.enemies.splice(i, 1);
-      }
-    }
-  }
-
-  private updateSpawner(dt: number) {
-    this.spawnT -= dt;
-    if (this.spawnT > 0) return;
-    this.spawnT = 3.5;
-    const alive = this.enemies.filter((e) => !e.dead).length;
-    const target = Math.min(42, 18 + this.relaysOn * 3 + Math.floor(this.storm * 12));
-    if (alive >= target) return;
-    const pt = this.randomSpot(30, 44, this.p.pos);
-    if (pt) this.spawnEnemy(this.rng.chance(0.6) ? 'hound' : 'husk', pt.x, pt.z, this.storm > 0.6 && this.rng.chance(0.4));
-  }
-
-  private spawnWave(n: number, minD = 18, maxD = 26) {
-    for (let i = 0; i < n; i++) {
-      const pt = this.randomSpot(minD, maxD, this.p.pos);
-      if (pt) this.spawnEnemy(this.rng.chance(0.7) ? 'hound' : 'husk', pt.x, pt.z, true);
-    }
+    (m.tip.material as ShaderMaterial).uniforms.uEmitBoost.value = 0.6 + 0.8 * (Math.sin(this.time * 6) > 0.6 ? 1 : 0);
   }
 
   // ------------------------------------------------------------------- bullets
@@ -1016,25 +1087,26 @@ export class Game {
       const steps = Math.max(1, Math.ceil(total / 0.3));
       for (let s = 0; s < steps && !dead; s++) {
         b.pos.addScaledVector(b.dir, total / steps);
-        for (const e of this.enemies) {
-          if (e.dead) continue;
-          const rad = e.kind === 'hound' ? 0.6 : 0.65;
-          const dx = b.pos.x - e.pos.x;
-          const dz = b.pos.z - e.pos.z;
-          if (dx * dx + dz * dz < rad * rad && b.pos.y < e.pos.y + 2.1) {
-            this.damageEnemy(e, b.dmg, b.dir);
+        const e = this.horde.bulletTest(b.pos, b.hit);
+        if (e) {
+          const res = this.horde.damage(e, b.dmg, b.dir, 'bullet');
+          if (res === 'kill' && b.pierce > 0) {
+            // the rifle round keeps going
+            b.pierce--;
+            (b.hit ??= new Set()).add(e);
+            b.dmg *= 0.8;
+          } else {
             dead = true;
             break;
           }
         }
-        if (dead) break;
         const g = this.world.heightAt(b.pos.x, b.pos.z);
         if (b.pos.y < g) {
           if (g < WATER_H + 0.05) this.ripple(b.pos.x, b.pos.z, 0.7);
           else this.burst(b.pos, 3, '.,·', COL.dust, 1.5, 1.5, 0.4);
           dead = true;
         } else if (this.world.colliders.blocked(b.pos.x, b.pos.y, b.pos.z, g)) {
-          this.burst(b.pos.clone().addScaledVector(b.dir, -0.2), 4, '*+.\'', COL.spark, 3, 2, 0.35);
+          this.burst(b.pos.clone().addScaledVector(b.dir, -0.2), 4, "*+.'", COL.spark, 3, 2, 0.35);
           dead = true;
         }
       }
@@ -1050,6 +1122,7 @@ export class Game {
   // ------------------------------------------------------------------- pickups
   private updatePickups(dt: number) {
     const p = this.p;
+    const A = this.arms;
     for (let i = this.pickups.length - 1; i >= 0; i--) {
       const k = this.pickups[i];
       k.t += dt;
@@ -1058,26 +1131,74 @@ export class Game {
       if (!p.alive || this.state !== 'playing') continue;
       if (Math.hypot(k.pos.x - p.pos.x, k.pos.z - p.pos.z) > 1.15) continue;
       let label = '';
-      if (k.kind === 'ammo') {
-        if (p.ammo >= 90) continue;
-        const n = 12 + Math.floor(Math.random() * 7);
-        p.ammo = Math.min(90, p.ammo + n);
-        label = `+${n} ROUNDS`;
-      } else if (k.kind === 'med') {
-        if (p.hp >= p.maxHp - 1) continue;
-        p.hp = Math.min(p.maxHp, p.hp + 40);
-        label = '+40 HP';
-      } else if (k.kind === 'iodine') {
-        p.rads = Math.max(0, p.rads - 35);
-        label = '-35 RAD';
-      } else {
-        const n = 1 + Math.floor(Math.random() * 3);
-        p.scrap += n;
-        label = `+${n} SCRAP`;
+      let sound: 'pickup' | 'eat' | 'drink' = 'pickup';
+      switch (k.kind) {
+        case 'rifleAmmo':
+        case 'carbineAmmo': {
+          const t: AmmoType = k.kind === 'rifleAmmo' ? 'rifle' : 'carbine';
+          const max = BALANCE.maxAmmo[t];
+          if (A.ammo[t] >= max) continue;
+          const [lo, hi] = BALANCE.ammoPickup[t];
+          const n = lo + Math.floor(Math.random() * (hi - lo + 1));
+          A.ammo[t] = Math.min(max, A.ammo[t] + n);
+          label = `+${n} ${t === 'rifle' ? 'RIFLE' : 'CARBINE'} ROUNDS`;
+          if (t === 'carbine' && !A.owned.carbine && this.once('tip-carbine-ammo')) this.hud.tip('Carbine rounds do not fit the rifle. Find a Rattle carbine: raiders carry them, and one lies at the Fallen Jet.');
+          break;
+        }
+        case 'med':
+        case 'beans':
+        case 'jerky': {
+          if (p.hp >= p.maxHp - 1) continue;
+          const n = BALANCE.heal[k.kind] ?? 10;
+          p.hp = Math.min(p.maxHp, p.hp + n);
+          label = `+${n} HP`;
+          if (k.kind !== 'med') sound = 'eat';
+          break;
+        }
+        case 'water': {
+          if (p.hp >= p.maxHp - 1 && p.rads < 1) continue;
+          p.hp = Math.min(p.maxHp, p.hp + (BALANCE.heal.water ?? 8));
+          p.rads = Math.max(0, p.rads - 8);
+          label = '+8 HP  -8 RAD';
+          sound = 'drink';
+          break;
+        }
+        case 'iodine':
+          if (p.rads < 1) continue;
+          p.rads = Math.max(0, p.rads - 35);
+          label = '-35 RAD';
+          break;
+        case 'radshield':
+          this.radShield = Math.min(120, this.radShield + BALANCE.radShieldTime);
+          label = `RAD-SHIELD ${BALANCE.radShieldTime}s`;
+          break;
+        case 'scrap': {
+          const n = 1 + Math.floor(Math.random() * 3);
+          p.scrap += n;
+          label = `+${n} SCRAP`;
+          break;
+        }
+        case 'carbine': {
+          if (A.owned.carbine) {
+            const n = 25;
+            A.ammo.carbine = Math.min(BALANCE.maxAmmo.carbine, A.ammo.carbine + n);
+            label = `+${n} CARBINE ROUNDS`;
+          } else {
+            A.owned.carbine = true;
+            A.ammo.carbine = Math.min(BALANCE.maxAmmo.carbine, A.ammo.carbine + BALANCE.carbineFound);
+            this.selectWeapon('carbine');
+            label = 'RATTLE CARBINE';
+            this.hud.radio('TOWER NINE', 'Is that a Rattle carbine? Raider work. It eats rounds as fast as it spits them, so feed it carbine rounds, not rifle.');
+            this.hud.tip(`New weapon. ${this.k('Q')} cycles weapons${this.input.touch.active ? '' : ', 1 2 3 pick one'}. The wheel shows what is loaded.`);
+          }
+          break;
+        }
       }
-      this.floatText(k.pos.clone().setY(k.pos.y + 1.2), label, k.kind === 'iodine' ? COL.green : COL.gold);
+      this.floatText(k.pos.clone().setY(k.pos.y + 1.2), label, PICKUPS[k.kind].col);
       this.burst(k.pos.clone().setY(k.pos.y + 0.4), 5, '+*·', COL.gold, 1.5, 2, 0.5, 2);
-      this.sfx.pickup();
+      if (sound === 'eat') this.sfx.eat();
+      else if (sound === 'drink') this.sfx.drink();
+      else this.sfx.pickup();
       this.worldRoot.remove(k.mesh);
       this.pickups.splice(i, 1);
     }
@@ -1106,6 +1227,7 @@ export class Game {
         m.lightMat.uniforms.uTint.value.set(lerp(2.4, 1, k), lerp(0.38, 1, k), lerp(0.26, 1, k));
         const d = Math.hypot(r.pos.x - p.pos.x, r.pos.z - p.pos.z);
         if (d < 3.4 && p.alive) near = r;
+        if (d < 7 && p.alive && this.once('tip-relay')) this.hud.tip(`Hold ${this.k('E')} at the relay until the bar fills. Let go and it drains. Waking a relay draws a crowd.`);
       }
     }
 
@@ -1115,7 +1237,7 @@ export class Game {
       if (r === near && this.interactHeld()) {
         r.progress = Math.min(1, r.progress + dt / 2.4);
         working = r.progress;
-        if (Math.random() < dt * 14) this.burst(r.pos.clone().setY(r.pos.y + 2.8), 1, '+*\'·', COL.cyan, 2, 2, 0.4, 1);
+        if (Math.random() < dt * 14) this.burst(r.pos.clone().setY(r.pos.y + 2.8), 1, "+*'·", COL.cyan, 2, 2, 0.4, 1);
         if (r.progress >= 1) this.activateRelay(r);
       } else {
         r.progress = Math.max(0, r.progress - dt * 0.6);
@@ -1132,9 +1254,9 @@ export class Game {
       this.transmitSpawn -= dt;
       if (this.transmitSpawn <= 0) {
         this.transmitSpawn = 1.6;
-        this.spawnWave(1, 20, 26);
+        this.horde.wave(1, 20, 26);
       }
-      if (Math.random() < dt * 20) this.burst(this.world.towerTop.clone().setY(this.world.towerTop.y - Math.random() * 30), 1, '+*·\'', COL.cyan, 2, 1, 0.6, 0);
+      if (Math.random() < dt * 20) this.burst(this.world.towerTop.clone().setY(this.world.towerTop.y - Math.random() * 30), 1, "+*·'", COL.cyan, 2, 1, 0.6, 0);
       if (this.transmit >= 1) this.win();
     } else if (this.transmit > 0 && this.transmit < 1) {
       this.transmit = Math.max(0, this.transmit - dt * 0.15);
@@ -1157,10 +1279,17 @@ export class Game {
     this.cam.addShake(0.6);
     this.burst(r.pos.clone().setY(r.pos.y + 3), 18, '+*·x', COL.cyan, 4, 3, 1, 3);
     this.hud.radio('TOWER NINE', RELAY_LINES[this.relaysOn - 1] ?? '', true);
-    this.spawnWave(1 + this.relaysOn, 18, 26);
+    this.horde.wave(1 + this.relaysOn, 18, 26);
     const a = Math.random() * TAU;
-    this.spawnPickup('ammo', r.pos.x + Math.cos(a) * 1.6, r.pos.z + Math.sin(a) * 1.6);
+    this.spawnPickup('rifleAmmo', r.pos.x + Math.cos(a) * 1.6, r.pos.z + Math.sin(a) * 1.6);
+    if (this.arms.owned.carbine) this.spawnPickup('carbineAmmo', r.pos.x + Math.cos(a + 1.6) * 1.6, r.pos.z + Math.sin(a + 1.6) * 1.6);
     if (this.p.hp < 60) this.spawnPickup('med', r.pos.x - Math.cos(a) * 1.6, r.pos.z - Math.sin(a) * 1.6);
+    this.help.trailT = 9;
+    if (this.relaysOn === 1) {
+      this.hud.tip(`Relay online. The next one is marked in cyan. ${this.k('M')} shows all five on the map.`);
+      if (!this.arms.owned.carbine) this.hud.radio('TOWER NINE', 'One more thing. There was a weapons locker in the tail of the fallen jet, east of the highway. If the raiders never found it, it beats a pipe.');
+    }
+    if (this.relaysOn === 5) this.hud.tip(`All five relays are awake. Tower Nine is marked: get inside the hut and hold ${this.k('E')}.`);
   }
 
   private win() {
@@ -1170,7 +1299,7 @@ export class Game {
     this.sfx.win();
     this.cam.addShake(1);
     this.hud.radio('TOWER NINE', 'SIGNAL SENT. Somewhere past the ash, a receiver just woke up.', true);
-    for (const e of this.enemies) e.aggro = false;
+    for (const e of this.horde.enemies) e.aggro = false;
   }
 
   private showEnd() {
@@ -1192,6 +1321,105 @@ export class Game {
     ].join('\n');
     this.screen('end');
     this.hud.show(false);
+  }
+
+  // ------------------------------------------------------- guidance and tips
+  private objective(): Objective {
+    const p = this.p;
+    if (this.relaysOn >= 5) {
+      const h = this.towerHut();
+      const pos = new Vector3(h.x, h.y, h.z);
+      const d = Math.hypot(h.x - p.pos.x, h.z - p.pos.z);
+      const hint = this.transmit > 0 ? `Keep holding ${this.k('E')}. Do not let go.` : d < 5.5 ? `Hold ${this.k('E')} to transmit.` : 'Get to the hut at the foot of Tower Nine.';
+      return { pos, key: 'tower', label: 'TRANSMIT', count: 'TOWER NINE', short: 'TOWER NINE', pips: '<b>■ ■ ■ ■ ■</b> <i>◆</i>', hint };
+    }
+    let best = this.relays[0];
+    let bd = 1e9;
+    for (const r of this.relays) {
+      if (r.active) continue;
+      const d = Math.hypot(r.pos.x - p.pos.x, r.pos.z - p.pos.z);
+      if (d < bd) {
+        bd = d;
+        best = r;
+      }
+    }
+    const pips = this.relays.map((r) => (r.active ? '<b>■</b>' : r === best ? '<i>□</i>' : '□')).join(' ') + ' ◇';
+    let hint: string;
+    if (bd < 3.4) hint = best.progress > 0 ? `Keep holding ${this.k('E')}. Letting go drains it.` : `Hold ${this.k('E')} at the relay housing.`;
+    else if (bd < 14) hint = 'The relay is just ahead.';
+    else {
+      const dx = best.pos.x - p.pos.x;
+      const dz = best.pos.z - p.pos.z;
+      const sx = dx * this.cam.right.x + dz * this.cam.right.z;
+      const sy = dx * this.cam.up.x + dz * this.cam.up.z;
+      const a = (Math.atan2(sx, sy) + TAU) % TAU;
+      hint = `Relay ${best.idx + 1} is ${SCREEN_DIRS[Math.round(a / (TAU / 8)) % 8]}.`;
+    }
+    return { pos: best.pos, key: `relay${best.idx}`, label: 'WAKE THE RELAYS', count: `${this.relaysOn} / 5`, short: `RELAY ${best.idx + 1}`, pips, hint };
+  }
+
+  /** Notice when the player is lost, and point the way again. */
+  private updateHelp(dt: number) {
+    const h = this.help;
+    const p = this.p;
+    const o = this.objective();
+    const d = Math.hypot(o.pos.x - p.pos.x, o.pos.z - p.pos.z);
+    if (o.key !== h.target) {
+      h.target = o.key;
+      h.bestD = d;
+      h.lostT = 0;
+    }
+    if (d < h.bestD - 3) {
+      h.bestD = d;
+      h.lostT = 0;
+    } else h.lostT += dt;
+    if (this.sinceHurt < 3) h.lostT = Math.min(h.lostT, 25); // fighting is not being lost
+    if (d < 8) h.lostT = 0;
+    if (h.lostT > 32) {
+      h.lostT = 0;
+      h.bestD = d;
+      h.trailT = 10;
+      this.hud.tip(`${o.short} is ${Math.round(d)}m away. Follow the cyan trail, or open the map with ${this.k('M')}.`);
+    }
+    h.trailT = Math.max(0, h.trailT - dt);
+
+    if (this.playT > 30 && this.once('tip-guide')) this.hud.tip(`${this.k('J')} opens the Field Guide: every creature, weapon and place in the basin, and how to deal with them.`);
+    if (p.rads > 18 && this.once('tip-rad')) this.hud.tip('RAD caps your health (the x marks on the HP bar). Iodine, clean water and Rad-Shield bring it down.');
+    if (!this.flags.has('tip-pickup')) {
+      for (const k of this.pickups) {
+        if (Math.hypot(k.pos.x - p.pos.x, k.pos.z - p.pos.z) < 4 && k.kind !== 'carbine') {
+          this.once('tip-pickup');
+          this.hud.tip('Walk over supplies to grab them. Food and medkits heal. Healing stays on the ground while your health is full.');
+          break;
+        }
+      }
+    }
+  }
+
+  /** Name new creatures the first time they come into view, and file them in the field guide. */
+  private updateSightings(dt: number) {
+    this.sightT -= dt;
+    if (this.sightT > 0) return;
+    this.sightT = 0.2;
+    const p = this.p;
+    const pr = this.proj;
+    for (const e of this.horde.enemies) {
+      if (e.dead || this.runSeen.has(e.kind)) continue;
+      if (e.kind === 'shade' && e.cloak > 0.55) continue;
+      const d = Math.hypot(e.pos.x - p.pos.x, e.pos.z - p.pos.z);
+      if (d > (e.kind === 'lamprey' ? 10 : 16)) continue;
+      this.cam.project(e.pos, this.r.cols, this.r.rows, pr);
+      if (pr.x < 2 || pr.x > this.r.cols - 2 || pr.y < 2 || pr.y > this.r.rows - 2) continue;
+      this.runSeen.add(e.kind);
+      e.tag = 3.5;
+      const first = !this.tally.seen.includes(e.kind);
+      if (first) {
+        this.tally.seen.push(e.kind);
+        this.saveTally();
+      }
+      this.hud.tip(`${first ? 'NEW ENTRY · ' : ''}${e.def.name} · ${this.k('J')} to read how to beat it`, 'guide');
+      if (e.kind !== 'hound' || this.relaysOn > 0) this.hud.radio('TOWER NINE', e.def.radio);
+    }
   }
 
   // ------------------------------------------------------------- ambient & fx
@@ -1232,7 +1460,7 @@ export class Game {
           vel: new Vector3(this.wind.x * 0.6 + (Math.random() - 0.5) * 0.3, 1.2 + Math.random(), this.wind.y * 0.6),
           life: 1.6,
           max: 1.6,
-          ch: Math.random() < 0.5 ? '.' : '\'',
+          ch: Math.random() < 0.5 ? '.' : "'",
           col: COL.ember,
           grav: -0.2,
         });
@@ -1298,16 +1526,22 @@ export class Game {
     G.uPlayer.value.copy(this.state === 'title' ? this.world.campfire : p.pos);
     G.uStorm.value = this.storm;
     G.uVision.value = lerp(31, 10, this.storm) * (this.state === 'won' ? 1 + smoothstep(0, 4, this.endT) * 2 : 1);
+    this.applyLights(this.cam.focus, true);
+  }
 
-    // light selection
+  /** Pick the lights nearest to `focus`. The player's lantern always wins a slot when `lantern` is set. */
+  private applyLights(focus: Vector3, lantern: boolean) {
+    const G = this.G;
+    const p = this.p;
     const cand = this.lightCand;
     cand.length = 0;
-    const fx = this.cam.focus.x;
-    const fz = this.cam.focus.z;
+    const fx = focus.x;
+    const fz = focus.z;
     const push = (x: number, y: number, z: number, r: number, c: RGB, i: number) => cand.push({ x, y, z, r, c, i, d: (x - fx) ** 2 + (z - fz) ** 2 });
-    const lp = this.state === 'title' ? this.world.spawn : p.pos;
-    const lantern = p.alive ? 1.15 : 0.5;
-    push(lp.x + Math.sin(p.facing) * 0.6, lp.y + 2.2, lp.z + Math.cos(p.facing) * 0.6, 12, [1, 0.72, 0.42], lantern);
+    if (lantern) {
+      const lp = this.state === 'title' ? this.world.spawn : p.pos;
+      push(lp.x + Math.sin(p.facing) * 0.6, lp.y + 2.2, lp.z + Math.cos(p.facing) * 0.6, 12, [1, 0.72, 0.42], p.alive ? 1.15 : 0.5);
+    }
     if (this.muzzle > 0) push(this.muzzlePos.x, this.muzzlePos.y, this.muzzlePos.z, 10, [1, 0.85, 0.5], 3.5);
     for (const r of this.relays) {
       if (r.active) push(r.pos.x, r.pos.y + 3, r.pos.z, 11, [0.35, 0.9, 1], 1.6);
@@ -1319,20 +1553,22 @@ export class Game {
       push(hut.x, hut.y + 3, hut.z, 14, [1, 0.4, 0.3], 1.5 + this.transmit * 2);
     }
     push(tt.x, tt.y, tt.z, 6, [1, 0.3, 0.2], 1);
+    for (const k of this.pickups) if (k.kind === 'carbine') push(k.pos.x, k.pos.y + 1, k.pos.z, 4.5, [0.4, 0.9, 1], 0.9);
+    this.horde.lights(push);
     for (const l of this.world.lights) {
       let i = l.intensity;
       if (l.kind === 'fire') i *= 0.72 + 0.4 * vnoise(this.time * 7 + l.seed * 100, l.seed * 50);
       else i *= 0.85 + 0.15 * Math.sin(this.time * 1.3 + l.seed * 10);
       push(l.pos.x, l.pos.y, l.pos.z, l.radius, l.color, i);
     }
-    const first = cand[0];
-    const rest = cand.slice(1).sort((a, b) => a.d - b.d);
-    const chosen = [first, ...rest].slice(0, MAX_LIGHTS);
-    chosen.forEach((c, i) => {
+    const chosen = lantern ? [cand[0], ...cand.slice(1).sort((a, b) => a.d - b.d)] : cand.sort((a, b) => a.d - b.d);
+    const n = Math.min(MAX_LIGHTS, chosen.length);
+    for (let i = 0; i < n; i++) {
+      const c = chosen[i];
       G.uLPos.value[i].set(c.x, c.y, c.z, c.r);
       G.uLCol.value[i].set(c.c[0], c.c[1], c.c[2], c.i);
-    });
-    G.uLCount.value = chosen.length;
+    }
+    G.uLCount.value = n;
   }
 
   // ------------------------------------------------------------------ overlay
@@ -1373,34 +1609,23 @@ export class Game {
     }
 
     const p = this.p;
-    // pickups labels
+    this.drawTrail();
+    this.horde.drawOverlay(ov, at, this.time);
+
+    // pickup labels
     for (const k of this.pickups) {
       const d = Math.hypot(k.pos.x - p.pos.x, k.pos.z - p.pos.z);
-      if (d > 5) continue;
+      const special = k.kind === 'carbine';
+      if (d > (special ? 10 : 5)) continue;
       at(this.tmp2.copy(k.pos).setY(k.pos.y + 0.9));
-      const name = k.kind === 'ammo' ? 'ROUNDS' : k.kind === 'med' ? 'MEDKIT' : k.kind === 'iodine' ? 'IODINE' : 'SCRAP';
-      ov.textCenter(pr.x, pr.y, name, COL.dim, 1 - d / 6);
-    }
-
-    // enemies: alert marks and health ticks
-    for (const e of this.enemies) {
-      if (e.dead) continue;
-      const h = e.kind === 'hound' ? 1.4 : 2.2;
-      if (e.alertT > 0) {
-        at(this.tmp2.copy(e.pos).setY(e.pos.y + h + 0.5));
-        ov.put(pr.x, pr.y, '!', COL.red);
-      } else if (e.hitT > 0) {
-        at(this.tmp2.copy(e.pos).setY(e.pos.y + h + 0.3));
-        const n = Math.max(1, Math.round((e.hp / e.maxHp) * 5));
-        ov.textCenter(pr.x, pr.y, '='.repeat(n) + '-'.repeat(5 - n), COL.red, 0.9);
-      }
+      ov.textCenter(pr.x, pr.y, PICKUPS[k.kind].name, special ? COL.cyan : COL.dim, special ? 1 : 1 - d / 6);
     }
 
     // threats outside the view: arrows pinned to the screen edge
     if (this.state === 'playing') {
       const blink = Math.floor(this.time * 4) % 2 === 0;
-      for (const e of this.enemies) {
-        if (e.dead || !e.aggro) continue;
+      for (const e of this.horde.enemies) {
+        if (e.dead || !e.aggro || (e.kind === 'shade' && e.cloak > 0.6)) continue;
         at(this.tmp2.copy(e.pos).setY(e.pos.y + 1));
         if (pr.x >= 0 && pr.x < cols && pr.y >= 3 && pr.y < rows - 3) continue;
         const cx = clamp(pr.x, 1, cols - 2);
@@ -1423,7 +1648,7 @@ export class Game {
       if (d > 7) continue;
       at(this.tmp2.copy(r.pos).setY(r.pos.y + 3.9));
       const k = d < 3.4 ? 1 : 0.55;
-      ov.textCenter(pr.x, pr.y, d < 3.4 ? '[E] REBOOT RELAY' : 'RELAY', COL.gold, k, true);
+      ov.textCenter(pr.x, pr.y, d < 3.4 ? '[E] REBOOT RELAY' : `RELAY ${r.idx + 1}`, COL.gold, k, true);
       if (r.progress > 0) ov.textCenter(pr.x, pr.y + 1, `[${'#'.repeat(Math.round(r.progress * 14))}${'·'.repeat(14 - Math.round(r.progress * 14))}]`, COL.cyan, 1, true);
     }
     if (this.relaysOn >= 5 && this.state === 'playing') {
@@ -1455,10 +1680,121 @@ export class Game {
       }
     }
 
-    // name tag
-    if (p.alive || this.state === 'dead') {
+    this.drawObjective();
+
+    // name tag, or the weapon wheel while switching
+    if (this.arms.wheelT > 0 && p.alive) this.drawWheel();
+    else if (p.alive || this.state === 'dead') {
       at(this.tmp2.copy(p.pos).setY(p.pos.y + 2.75));
       ov.textCenter(pr.x, pr.y, this.callsign, COL.white, p.alive ? 1 : 0.5);
+    }
+  }
+
+  /** A pulsing dotted trail on the ground from the player toward the objective. */
+  private drawTrail() {
+    if (this.state !== 'playing' || this.help.trailT <= 0) return;
+    const ov = this.r.overlay;
+    const pr = this.proj;
+    const p = this.p;
+    const o = this.objective();
+    const d = Math.hypot(o.pos.x - p.pos.x, o.pos.z - p.pos.z);
+    if (d < 4) return;
+    const fade = Math.min(1, this.help.trailT / 1.5);
+    const ux = (o.pos.x - p.pos.x) / d;
+    const uz = (o.pos.z - p.pos.z) / d;
+    const len = Math.min(16, d - 2.5);
+    for (let s = 1.4; s < len; s += 0.42) {
+      const x = p.pos.x + ux * s;
+      const z = p.pos.z + uz * s;
+      const wave = 0.5 + 0.5 * Math.cos(s * 0.8 - this.time * 6);
+      this.cam.project(this.tmp2.set(x, this.world.heightAt(x, z) + 0.15, z), this.r.cols, this.r.rows, pr);
+      ov.put(pr.x, pr.y, '•', COL.cyan, fade * (0.55 + 0.5 * wave));
+    }
+    const x = p.pos.x + ux * len;
+    const z = p.pos.z + uz * len;
+    this.cam.project(this.tmp2.set(x, this.world.heightAt(x, z) + 0.15, z), this.r.cols, this.r.rows, pr);
+    const sx = ux * this.cam.right.x + uz * this.cam.right.z;
+    const sy = ux * this.cam.up.x + uz * this.cam.up.z;
+    ov.put(pr.x, pr.y, Math.abs(sx) > Math.abs(sy) ? (sx > 0 ? '>' : '<') : sy > 0 ? '^' : 'v', COL.cyan, fade);
+  }
+
+  /** A floating marker over the objective, or an arrow pinned to the screen edge when it is out of view. */
+  private drawObjective() {
+    if (this.state !== 'playing') return;
+    const ov = this.r.overlay;
+    const cols = this.r.cols;
+    const rows = this.r.rows;
+    const pr = this.proj;
+    const p = this.p;
+    const o = this.objective();
+    const d = Math.hypot(o.pos.x - p.pos.x, o.pos.z - p.pos.z);
+    if (d < 8) return; // the close-range prompt takes over
+    const pulse = 0.6 + 0.4 * Math.sin(this.time * 5);
+    const label = `${o.short} · ${Math.round(d)}m`;
+    this.cam.project(this.tmp2.set(o.pos.x, o.pos.y + 5.2, o.pos.z), cols, rows, pr);
+    if (pr.x >= 3 && pr.x < cols - 3 && pr.y >= 6 && pr.y < rows - 7) {
+      const bob = Math.round(Math.sin(this.time * 3) * 0.6);
+      ov.put(pr.x, pr.y + bob, '▼', COL.cyan, pulse);
+      ov.textCenter(pr.x, pr.y - 1 + bob, label, COL.cyan, 0.9, true);
+      return;
+    }
+    const cx = cols / 2;
+    const cy = rows / 2;
+    const dx = pr.x - cx;
+    const dy = pr.y - cy;
+    const mx = cols / 2 - 4;
+    // keep clear of the storm timer and tip line at the top, and the radio at the bottom
+    const my = dy < 0 ? rows / 2 - Math.max(8, Math.round(rows * 0.18)) : rows / 2 - Math.max(9, Math.round(rows * 0.2));
+    const t = Math.min(mx / Math.max(1e-3, Math.abs(dx)), my / Math.max(1e-3, Math.abs(dy)));
+    const ex = Math.round(cx + dx * t);
+    const ey = Math.round(cy + dy * t);
+    const side = Math.abs(Math.abs(dx * t) - mx) < 1;
+    if (side) {
+      const s = dx > 0 ? `${label} >>` : `<< ${label}`;
+      ov.text(dx > 0 ? ex - s.length + 1 : ex, ey, s, COL.cyan, pulse, true);
+    } else {
+      const lx = clamp(ex, label.length / 2 + 2, cols - label.length / 2 - 2);
+      ov.textCenter(lx, ey, dy > 0 ? 'vv' : '^^', COL.cyan, pulse, true);
+      ov.textCenter(lx, ey + (dy > 0 ? -1 : 1), label, COL.cyan, 0.9, true);
+    }
+  }
+
+  /** A fan of weapon slots over the player's head while switching. */
+  private drawWheel() {
+    const ov = this.r.overlay;
+    const pr = this.proj;
+    const A = this.arms;
+    const p = this.p;
+    const k = Math.min(1, A.wheelT / 0.35);
+    this.cam.project(this.tmp2.copy(p.pos).setY(p.pos.y + 1.0), this.r.cols, this.r.rows, pr);
+    const cx = pr.x;
+    const cy = pr.y;
+    // an arc over the player: pipe on the left, rifle on top, carbine on the right
+    const R = 19;
+    const RY = 11;
+    const slots: [WeaponId, number][] = [
+      ['pipe', Math.PI * 0.86],
+      ['rifle', Math.PI / 2],
+      ['carbine', Math.PI * 0.14],
+    ];
+    for (let i = 0; i <= 36; i++) {
+      const a = Math.PI * 0.86 - (Math.PI * 0.72 * i) / 36;
+      ov.put(cx + Math.cos(a) * R, cy - Math.sin(a) * RY, '·', COL.dim, 0.4 * k);
+    }
+    for (const [id, a] of slots) {
+      const w = WEAPONS[id];
+      const sel = id === A.cur;
+      const owned = A.owned[id];
+      const x = Math.round(cx + Math.cos(a) * R);
+      const y = Math.round(cy - Math.sin(a) * RY);
+      const name = `${w.slot} ${owned ? w.name : '· · ·'}`;
+      const ammo = !owned ? 'NOT FOUND' : w.ammo ? `${A.ammo[w.ammo]} / ${BALANCE.maxAmmo[w.ammo]}` : 'MELEE';
+      const empty = owned && !!w.ammo && A.ammo[w.ammo] === 0;
+      const width = Math.max(name.length, ammo.length) + 4;
+      for (let j = -1; j <= 1; j++) ov.textCenter(x, y + j, ' '.repeat(width), COL.dim, 1, true);
+      ov.textCenter(x, y - 1, sel ? `[ ${name} ]` : name, sel ? COL.gold : COL.dim, k * (sel ? 1 : 0.7), true);
+      ov.textCenter(x, y, ammo, empty ? COL.red : sel ? COL.cyan : COL.dim, k * (sel ? 1 : 0.6), true);
+      if (sel) ov.textCenter(x, y + 1, '▲', COL.gold, k);
     }
   }
 
@@ -1493,44 +1829,26 @@ export class Game {
   private setLogoSpace(rowsFromTop: number) {
     if (rowsFromTop === this.logoSpace) return;
     this.logoSpace = rowsFromTop;
-    const px = (rowsFromTop * this.r.cellPxH) / this.r.dpr - ((this.r.rows * this.r.cellPxH - this.r.viewH) / 2) / this.r.dpr;
+    const px = (rowsFromTop * this.r.cellPxH) / this.r.dpr - (this.r.rows * this.r.cellPxH - this.r.viewH) / 2 / this.r.dpr;
     document.documentElement.style.setProperty('--logo-space', `${Math.round(px)}px`);
   }
 
   // ---------------------------------------------------------------------- HUD
-  private objective(): { pos: Vector3; label: string; count: string; hint: string } {
-    const p = this.p;
-    if (this.relaysOn >= 5) {
-      const h = this.towerHut();
-      return { pos: new Vector3(h.x, h.y, h.z), label: 'TOWER NINE', count: 'TRANSMIT', hint: this.transmit > 0 ? 'Hold E. Do not let go.' : 'Reach the tower hut and hold E.' };
-    }
-    let best: Relay | null = null;
-    let bd = 1e9;
-    for (const r of this.relays) {
-      if (r.active) continue;
-      const d = Math.hypot(r.pos.x - p.pos.x, r.pos.z - p.pos.z);
-      if (d < bd) {
-        bd = d;
-        best = r;
-      }
-    }
-    const hints = ['Follow the static.', 'Search the next glow.', 'Wake the next relay.', 'The tower is listening.', 'One more.'];
-    return { pos: best!.pos, label: 'RELAYS', count: `${this.relaysOn} / 5`, hint: hints[this.relaysOn] ?? '' };
-  }
-
   private updateHud(dt: number) {
     this.hud.update(dt);
     if (this.state !== 'playing' && this.state !== 'paused') return;
     const p = this.p;
-    this.hud.setVitals(Math.max(0, p.hp), p.maxHp, p.rads, p.stamina);
-    this.hud.setWeapon(p.ammo, 90, p.scrap, p.kills);
+    const A = this.arms;
+    this.hud.setVitals(Math.max(0, p.hp), p.maxHp, p.rads, p.stamina, this.radShield);
+    this.hud.setArms(A.cur, A.owned, A.ammo, p.scrap, p.kills, this.input.touch.active ? '⇄' : 'Q');
     const o = this.objective();
     const d = this.tmp2.set(o.pos.x - p.pos.x, 0, o.pos.z - p.pos.z);
     const sx = d.dot(this.cam.right);
     const sy = d.dot(this.cam.up);
-    this.hud.setObjective(o.label, o.count, o.hint, (Math.atan2(sx, sy) * 180) / Math.PI, Math.hypot(d.x, d.z));
+    this.hud.setObjective(o.label, o.count, o.pips, o.hint, (Math.atan2(sx, sy) * 180) / Math.PI, Math.hypot(d.x, d.z));
     this.hud.setStorm(STORM_TOTAL - this.playT, this.storm);
     this.hud.fadeKeys(this.playT > 14);
+    if (this.state === 'paused') this.setText('p-obj', `${o.label} · ${o.count}\n${o.hint}`);
   }
 
   private mapAcc = 0;
@@ -1548,15 +1866,33 @@ export class Game {
     const W = this.world;
     const grid = W.mapBase.map((r) => [...r]);
     const cls: string[][] = grid.map((r) => r.map((c) => (c === '~' ? 'w' : c === '=' ? 'r' : c === '^' ? 'm' : '')));
+    const cell = (x: number, z: number) => W.mapCell(x, z, this.cam.groundRight, this.cam.groundFwd);
     const mark = (x: number, z: number, ch: string, c: string) => {
-      const { i, j } = W.mapCell(x, z, this.cam.groundRight, this.cam.groundFwd);
+      const { i, j } = cell(x, z);
       if (j < 0 || j >= grid.length || i < 0 || i >= grid[0].length) return;
       grid[j][i] = ch;
       cls[j][i] = c;
     };
+    const blink = Math.floor(this.time * 3) % 2 === 0;
+    // the way to go: a dotted line from you to the objective
+    const o = this.objective();
+    const a = cell(this.p.pos.x, this.p.pos.z);
+    const b = cell(o.pos.x, o.pos.z);
+    const n = Math.max(Math.abs(b.i - a.i), Math.abs(b.j - a.j));
+    for (let s = 1; s < n; s++) {
+      const i = Math.round(a.i + ((b.i - a.i) * s) / n);
+      const j = Math.round(a.j + ((b.j - a.j) * s) / n);
+      if (j < 0 || j >= grid.length || i < 0 || i >= grid[0].length) continue;
+      if (s % 2 === 0) {
+        grid[j][i] = '·';
+        cls[j][i] = 'n';
+      }
+    }
     for (const l of W.landmarks) if (l.cls !== 'lake') mark(l.x, l.z, l.ch, l.cls === 'tower' ? 't' : 'l');
-    this.relays.forEach((r) => mark(r.pos.x, r.pos.z, String(r.idx + 1), r.active ? 'on' : 'off'));
-    if (Math.floor(this.time * 3) % 2 === 0 || !this.p.alive) mark(this.p.pos.x, this.p.pos.z, '@', 'p');
+    for (const k of this.pickups) if (k.kind === 'carbine') mark(k.pos.x, k.pos.z, '+', 'g');
+    this.relays.forEach((r) => mark(r.pos.x, r.pos.z, String(r.idx + 1), r.active ? 'on' : o.key === `relay${r.idx}` ? (blink ? 'next' : 'off') : 'off'));
+    if (o.key === 'tower' && blink) mark(o.pos.x, o.pos.z, 'T', 'next');
+    if (blink || !this.p.alive) mark(this.p.pos.x, this.p.pos.z, '@', 'p');
     let html = '<span class="head">ASHFALL BASIN · M TO CLOSE</span>\n';
     for (let j = 0; j < grid.length; j++) {
       let cur = '';
@@ -1573,12 +1909,16 @@ export class Game {
       if (run) html += cur ? `<span class="${cur}">${run}</span>` : run;
       html += '\n';
     }
-    html += '<span class="head">@ YOU   1-5 RELAYS   T TOWER   A CAMP   # RUINS   $ FUEL   % WRECK   & BONES</span>';
+    html += '<span class="head">@ YOU  <span class="n">···</span> NEXT  1-5 RELAYS  T TOWER  <span class="g">+</span> CARBINE  A CAMP  H TOWN  $ FUEL  % JET  & RIBS  # RUINS</span>';
     el.innerHTML = html;
   }
 
   // ------------------------------------------------------------------- render
   render() {
+    if (this.guide.isOpen) {
+      this.guide.render();
+      return;
+    }
     this.r.render({
       scene: this.scene,
       worldRoot: this.worldRoot,
@@ -1605,12 +1945,20 @@ export class Game {
       setStormTime: (t: number) => (this.playT = t),
       activateAll: () => this.relays.forEach((r) => !r.active && this.activateRelay(r)),
       relays: () => this.relays.map((r) => r.pos.toArray()),
-      state: () => ({ state: this.state, hp: this.p.hp, pos: this.p.pos.toArray(), enemies: this.enemies.length, relays: this.relaysOn }),
+      state: () => ({ state: this.state, hp: this.p.hp, pos: this.p.pos.toArray(), enemies: this.horde.enemies.length, relays: this.relaysOn, arms: this.arms }),
       world: this.world,
       player: this.p,
+      horde: this.horde,
       face: (deg: number) => (this.p.facing = (deg * Math.PI) / 180),
       god: (on = true) => (this.god = on),
-      spawn: (kind: EnemyKind, dx: number, dz: number) => this.spawnEnemy(kind, this.p.pos.x + dx, this.p.pos.z + dz, true).kind,
+      spawn: (kind: EnemyKind, dx: number, dz: number, aggro = true) => this.horde.spawn(kind, this.p.pos.x + dx, this.p.pos.z + dz, aggro).kind,
+      clearEnemies: () => this.horde.clear(),
+      give: () => {
+        this.arms.owned.carbine = true;
+        this.arms.ammo = { ...BALANCE.maxAmmo };
+      },
+      weapon: (id: WeaponId) => this.selectWeapon(id),
+      guide: (tab?: GuideTab, idx?: number) => this.openGuide(tab, idx),
     };
   }
 }

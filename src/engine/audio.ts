@@ -205,4 +205,92 @@ export class Sfx {
   ui() {
     this.tone(1200, 0.04, 'square', 0.06);
   }
+
+  // ------------------------------------------------------------ weapons
+  /** The carbine: lighter and snappier than the rifle. */
+  shotLight() {
+    this.noise(0.12, 0.55, 'lowpass', 5200, 700, 0.8);
+    this.tone(210, 0.08, 'square', 0.16, 90);
+    this.noise(0.04, 0.3, 'highpass', 3800, 2600, 0.6);
+  }
+  swap() {
+    this.tone(540, 0.05, 'square', 0.07, 420);
+    this.noise(0.06, 0.16, 'highpass', 3200, 2200, 1, 0.05);
+  }
+  eat() {
+    this.noise(0.07, 0.22, 'bandpass', 1400, 900, 2);
+    this.noise(0.07, 0.2, 'bandpass', 1200, 800, 2, 0.12);
+    this.noise(0.07, 0.18, 'bandpass', 1300, 850, 2, 0.24);
+  }
+  drink() {
+    this.tone(300, 0.12, 'sine', 0.15, 500);
+    this.tone(340, 0.12, 'sine', 0.12, 600, 0.15);
+  }
+  toast() {
+    this.tone(880, 0.06, 'triangle', 0.08);
+    this.tone(1320, 0.1, 'triangle', 0.08, 1320, 0.07);
+  }
+  page() {
+    this.noise(0.05, 0.08, 'bandpass', 3000, 2000, 2);
+    this.tone(1500, 0.03, 'square', 0.035);
+  }
+
+  // ----------------------------------------------------------- creatures
+  chitter() {
+    for (let i = 0; i < 3; i++) this.tone(2300 + Math.random() * 700, 0.03, 'square', 0.035, 1700, i * 0.045);
+  }
+  screech() {
+    this.tone(1900, 0.45, 'sawtooth', 0.06, 700);
+    this.noise(0.4, 0.08, 'bandpass', 2600, 1300, 4);
+  }
+  gurgle() {
+    this.tone(90, 0.6, 'sine', 0.18, 170);
+    this.noise(0.6, 0.1, 'lowpass', 500, 900, 3);
+  }
+  spit() {
+    this.noise(0.22, 0.28, 'bandpass', 900, 300, 2);
+    this.tone(260, 0.15, 'triangle', 0.1, 120);
+  }
+  splash() {
+    this.noise(0.35, 0.3, 'lowpass', 1600, 200, 1);
+  }
+  hiss() {
+    this.noise(1.1, 0.22, 'highpass', 3800, 6500, 0.7);
+  }
+  boom() {
+    this.noise(1.3, 1.0, 'lowpass', 1800, 40, 0.7);
+    this.tone(70, 0.9, 'sine', 0.85, 25);
+  }
+  raiderShot() {
+    this.noise(0.14, 0.4, 'bandpass', 2300, 500, 1.2);
+    this.tone(160, 0.1, 'square', 0.1, 70);
+  }
+  roar() {
+    this.tone(85, 0.95, 'sawtooth', 0.28, 42);
+    this.noise(0.9, 0.28, 'bandpass', 420, 180, 2);
+  }
+  crash() {
+    this.noise(0.5, 0.8, 'lowpass', 2600, 100, 1);
+    this.tone(60, 0.4, 'square', 0.28, 30);
+  }
+  stomp() {
+    this.tone(55, 0.25, 'sine', 0.45, 35);
+    this.noise(0.2, 0.28, 'lowpass', 400, 100, 1);
+  }
+  clank() {
+    this.tone(1300, 0.12, 'triangle', 0.14, 1100);
+    this.tone(1760, 0.1, 'triangle', 0.08, 1500);
+  }
+  whisper() {
+    this.noise(0.9, 0.16, 'bandpass', 1700, 3600, 6);
+    this.noise(0.7, 0.1, 'bandpass', 900, 1500, 5, 0.15);
+  }
+  rumble() {
+    this.noise(0.8, 0.32, 'lowpass', 220, 90, 1);
+    this.tone(45, 0.6, 'sine', 0.28, 35);
+  }
+  erupt() {
+    this.noise(0.5, 0.7, 'lowpass', 1300, 150, 0.8);
+    this.tone(110, 0.4, 'sawtooth', 0.22, 50);
+  }
 }
