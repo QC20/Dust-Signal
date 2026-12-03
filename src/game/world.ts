@@ -3,6 +3,7 @@ import { RNG, fbm, smoothstep, clamp, lerp, distToSegment } from '../engine/math
 import { GeometryBuilder, Col, PartOpts } from './builder';
 import { CollisionWorld } from './collision';
 import { MAT, WATER_H, Globals, worldMaterial, terrainMaterial, waterMaterial } from '../engine/materials';
+import type { LevelId, PickupKind, WeaponId } from './content';
 
 export const SIZE = 240;
 export const PLAY_R = 92;
@@ -26,6 +27,14 @@ export interface Landmark {
   ch: string;
   cls: string;
 }
+/** Something worth finding that sits in a fixed place: a weapons locker, a crate of grenades. */
+export interface Stash {
+  kind: PickupKind;
+  weapon?: WeaponId;
+  tier?: number;
+  x: number;
+  z: number;
+}
 
 const C = {
   conc: [0x9d998f, 0x8c877c, 0xa7a294, 0x7f7a70],
@@ -40,6 +49,14 @@ const C = {
   toxic: 0x7fc24a,
   alu: 0xaaa69b,
   cloth: 0x8d6f4d,
+  pine: [0x557f4c, 0x5f8a55, 0x4d7650, 0x678f58, 0x5a8452],
+  char: [0x5a5650, 0x4e4a44, 0x625a50],
+  bark: 0x6a4a32,
+  granite: 0x9a9894,
+  log: 0x7a5a3e,
+  khaki: 0xa09068,
+  olive: 0x5a6640,
+  white: 0xd8d4c8,
 } as const;
 
 /** Procedurally generated wasteland: heightfield, props, colliders, lights and minimap. */
@@ -50,21 +67,23 @@ export class World {
   readonly lights: LightSpot[] = [];
   readonly toxics: { x: number; z: number; r: number }[] = [];
   readonly landmarks: Landmark[] = [];
-  readonly lakes: Lake[];
-  readonly road: [number, number][];
-  readonly spawn: Vector3;
-  readonly campfire: Vector3;
-  readonly tower: Vector3;
-  readonly towerTop: Vector3;
-  readonly relays: Vector3[];
+  lakes!: Lake[];
+  road!: [number, number][];
+  spawn!: Vector3;
+  campfire!: Vector3;
+  /** the goal: Tower Nine in the basin, the Kessel dish in the Blackpine */
+  tower!: Vector3;
+  towerTop!: Vector3;
+  /** where you stand to transmit */
+  hut!: Vector3;
+  relays!: Vector3[];
   /** named places, used by spawns, the field guide and the map */
-  readonly sites = {
-    fuel: new Vector3(-42, 0, 47),
-    town: new Vector3(-16, 0, -44),
-    jet: new Vector3(60, 0, -32),
-    ribs: new Vector3(-44, 0, 14),
-    road: new Vector3(-5, 0, 40),
-  };
+  sites: Record<string, Vector3> = {};
+  readonly stashes: Stash[] = [];
+  /** tree trunks, for the map */
+  readonly trees: { x: number; z: number }[] = [];
+  mapTitle = 'ASHFALL BASIN';
+  mapLegend = '1-5 RELAYS  T TOWER  A CAMP  H TOWN  $ FUEL  % JET  & RIBS  # RUINS';
   terrain!: Mesh;
   water!: Mesh;
   props!: Mesh;
@@ -81,13 +100,73 @@ export class World {
   private roadCum: number[] = [];
   private flats: { x: number; z: number; r: number; h: number }[] = [];
 
-  constructor(seed: number, G: Globals, mapRight: Vector3, mapUp: Vector3) {
-    this.rng = new RNG(seed);
+  constructor(
+    seed: number,
+    G: Globals,
+    mapRight: Vector3,
+    mapUp: Vector3,
+    readonly level: LevelId = 'basin',
+  ) {
+    this.rng = new RNG(seed + (level === 'pine' ? 7919 : 0));
     this.b = new GeometryBuilder(seed * 7 + 3);
     this.ox = this.rng.range(0, 500);
     this.oz = this.rng.range(0, 500);
-    const j = () => this.rng.range(-3, 3);
+    if (level === 'pine') this.layoutPine();
+    else this.layoutBasin();
+    let cum = 0;
+    for (let i = 0; i < this.road.length - 1; i++) {
+      const [ax, az] = this.road[i];
+      const [bx, bz] = this.road[i + 1];
+      const len = Math.hypot(bx - ax, bz - az);
+      this.roadLen.push(len);
+      this.roadCum.push(cum);
+      cum += len;
+    }
+    for (const f of this.flats) f.h = this.smoothH(f.x, f.z);
 
+    this.heights = new Float32Array(this.N * this.N);
+    this.buildTerrain(G);
+    const goalH = level === 'pine' ? 16 : 37.5;
+    this.towerTop = new Vector3(this.tower.x, this.heightAt(this.tower.x, this.tower.z) + goalH, this.tower.z);
+    this.hut = new Vector3(this.tower.x, 0, this.tower.z + 7.5);
+    this.hut.y = this.heightAt(this.hut.x, this.hut.z);
+    for (const r of this.relays) r.y = this.heightAt(r.x, r.z) + 0.3;
+    this.spawn.y = this.heightAt(this.spawn.x, this.spawn.z);
+    this.campfire.y = this.heightAt(this.campfire.x, this.campfire.z);
+    for (const s of Object.values(this.sites)) s.y = this.heightAt(s.x, s.z);
+
+    if (level === 'pine') this.buildPineProps();
+    else this.buildProps();
+    // tall props thin out between the camera and the player
+    this.props = new Mesh(this.b.build(), worldMaterial(G, { cut: 1 }));
+    this.props.frustumCulled = false;
+
+    const wg = new PlaneGeometry(SIZE, SIZE, 1, 1);
+    wg.rotateX(-Math.PI / 2);
+    this.water = new Mesh(wg, waterMaterial(G));
+    this.water.position.y = WATER_H;
+    this.water.frustumCulled = false;
+
+    this.buildMap(mapRight, mapUp);
+  }
+
+  /** Free the GPU buffers when the level changes. */
+  dispose() {
+    for (const m of [this.terrain, this.props, this.water]) {
+      m.geometry.dispose();
+      (m.material as { dispose(): void }).dispose();
+    }
+  }
+
+  private layoutBasin() {
+    const j = () => this.rng.range(-3, 3);
+    this.sites = {
+      fuel: new Vector3(-42, 0, 47),
+      town: new Vector3(-16, 0, -44),
+      jet: new Vector3(60, 0, -32),
+      ribs: new Vector3(-44, 0, 14),
+      road: new Vector3(-5, 0, 40),
+    };
     this.road = [
       [-130, 52],
       [-80, 46 + j()],
@@ -98,15 +177,6 @@ export class World {
       [82, -24],
       [130, -36],
     ];
-    let cum = 0;
-    for (let i = 0; i < this.road.length - 1; i++) {
-      const [ax, az] = this.road[i];
-      const [bx, bz] = this.road[i + 1];
-      const len = Math.hypot(bx - ax, bz - az);
-      this.roadLen.push(len);
-      this.roadCum.push(cum);
-      cum += len;
-    }
 
     this.lakes = [
       { x: 52 + j(), z: 46 + j(), r: 10 },
@@ -137,27 +207,55 @@ export class World {
       { x: -44, z: 14, r: 12, h: 0 },
       ...this.relays.map((r) => ({ x: r.x, z: r.z, r: 7, h: 0 })),
     ];
-    for (const f of this.flats) f.h = this.smoothH(f.x, f.z);
+  }
 
-    this.heights = new Float32Array(this.N * this.N);
-    this.buildTerrain(G);
-    this.towerTop = new Vector3(this.tower.x, this.heightAt(this.tower.x, this.tower.z) + 37.5, this.tower.z);
-    for (const r of this.relays) r.y = this.heightAt(r.x, r.z) + 0.3;
-    this.spawn.y = this.heightAt(this.spawn.x, this.spawn.z);
-    this.campfire.y = this.heightAt(this.campfire.x, this.campfire.z);
-    for (const s of Object.values(this.sites)) s.y = this.heightAt(s.x, s.z);
-
-    this.buildProps();
-    this.props = new Mesh(this.b.build(), worldMaterial(G));
-    this.props.frustumCulled = false;
-
-    const wg = new PlaneGeometry(SIZE, SIZE, 1, 1);
-    wg.rotateX(-Math.PI / 2);
-    this.water = new Mesh(wg, waterMaterial(G));
-    this.water.position.y = WATER_H;
-    this.water.frustumCulled = false;
-
-    this.buildMap(mapRight, mapUp);
+  private layoutPine() {
+    const j = () => this.rng.range(-2, 2);
+    this.mapTitle = 'THE BLACKPINE';
+    this.mapLegend = '1-5 REPEATERS  T ARRAY  A TRAILHEAD  M MILL  K CHECKPOINT  L LOOKOUT  C CABINS';
+    this.sites = {
+      mill: new Vector3(26, 0, 36),
+      checkpoint: new Vector3(-25, 0, -1),
+      lookout: new Vector3(66, 0, -34),
+      cabins: new Vector3(-40, 0, 52),
+      county: new Vector3(-5, 0, 14),
+    };
+    this.road = [
+      [130, 26],
+      [80, 32 + j()],
+      [44, 14],
+      [10, 22 + j()],
+      [-20, 6],
+      [-36, -18],
+      [-46, -34],
+    ];
+    this.lakes = [
+      { x: -30 + j(), z: -70 + j(), r: 10 },
+      { x: 40 + j(), z: -30 + j(), r: 7 },
+      { x: -66 + j(), z: 26 + j(), r: 8 },
+      { x: 12, z: 56, r: 5 },
+      { x: 50, z: -58, r: 6 },
+      { x: 72, z: 6, r: 4.5 },
+    ];
+    this.spawn = new Vector3(64, 0, 42);
+    this.campfire = new Vector3(65.6, 0, 40.6);
+    this.tower = new Vector3(-52, 0, -48);
+    this.relays = [
+      new Vector3(36 + j() * 0.5, 0, 60),
+      new Vector3(76, 0, -14 + j() * 0.5),
+      new Vector3(14, 0, -14 + j()),
+      new Vector3(-44, 0, 32 + j() * 0.5),
+      new Vector3(-16, 0, -52),
+    ];
+    this.flats = [
+      { x: this.spawn.x, z: this.spawn.z, r: 12, h: 0 },
+      { x: this.tower.x, z: this.tower.z, r: 19, h: 0 },
+      { x: 26, z: 36, r: 15, h: 0 },
+      { x: -25, z: -1, r: 11, h: 0 },
+      { x: 66, z: -34, r: 9, h: 0 },
+      { x: -40, z: 52, r: 15, h: 0 },
+      ...this.relays.map((r) => ({ x: r.x, z: r.z, r: 7, h: 0 })),
+    ];
   }
 
   // ------------------------------------------------------------------ terrain
@@ -195,21 +293,30 @@ export class World {
         const x = -half + ix;
         const z = -half + iz;
         const i = iz * N + ix;
-        const n = fbm(x * 0.011 + this.ox, z * 0.011 + this.oz, 4);
-        let h = 1.1 + (n - 0.5) * 5;
+        const pine = this.level === 'pine';
+        const n = fbm(x * (pine ? 0.014 : 0.011) + this.ox, z * (pine ? 0.014 : 0.011) + this.oz, 4);
+        let h = pine ? 1.5 + (n - 0.5) * 7 : 1.1 + (n - 0.5) * 5;
         const rp = (x * 0.55 + z * 0.83) * 0.08 + fbm(x * 0.02 + 40, z * 0.02 + 40, 3) * 4;
         const ridgeMask = smoothstep(0.35, 0.7, fbm(x * 0.009 + 9, z * 0.009 + 3, 3));
-        h += Math.pow(1 - Math.abs(Math.sin(rp)), 3) * 2.4 * ridgeMask;
+        h += Math.pow(1 - Math.abs(Math.sin(rp)), 3) * (pine ? 1.2 : 2.4) * ridgeMask;
 
         const road = this.roadInfo(x, z);
         // keep mesas away from the road, lakes and points of interest
         let keepOut = smoothstep(9, 20, road.d);
         for (const f of this.flats) keepOut = Math.min(keepOut, smoothstep(f.r, f.r + 14, Math.hypot(x - f.x, z - f.z)));
         for (const l of this.lakes) keepOut = Math.min(keepOut, smoothstep(l.r * 1.6, l.r * 1.6 + 10, Math.hypot(x - l.x, z - l.z)));
-        const mn = fbm(x * 0.028 + 71, z * 0.028 + 13, 4);
-        const mesa = smoothstep(0.63, 0.7, mn) * keepOut;
-        h = lerp(h, h * 0.3 + 6.5 + (mn - 0.7) * 6, mesa);
-        let rock = mesa;
+        const mn = fbm(x * (pine ? 0.045 : 0.028) + 71, z * (pine ? 0.045 : 0.028) + 13, 4);
+        let rock: number;
+        if (pine) {
+          // granite outcrops pushing up through the forest floor
+          const out = smoothstep(0.66, 0.71, mn) * keepOut;
+          h = lerp(h, Math.max(h, 2) + 1.6 + (mn - 0.66) * 14, out);
+          rock = out;
+        } else {
+          const mesa = smoothstep(0.63, 0.7, mn) * keepOut;
+          h = lerp(h, h * 0.3 + 6.5 + (mn - 0.7) * 6, mesa);
+          rock = mesa;
+        }
 
         const roadMask = 1 - smoothstep(4, 10, road.d);
         h = lerp(h, this.smoothH(x, z), roadMask);
@@ -221,7 +328,7 @@ export class World {
 
         // only the lake bowls may dip below the waterline
         h = Math.max(h, 0.25 + 0.15 * fbm(x * 0.05, z * 0.05, 2));
-        let crack = smoothstep(0.62, 0.7, fbm(x * 0.02 + 200, z * 0.02 + 50, 3)) * 0.8;
+        let crack = this.level === 'pine' ? 0 : smoothstep(0.62, 0.7, fbm(x * 0.02 + 200, z * 0.02 + 50, 3)) * 0.8;
         for (const l of this.lakes) {
           const t = Math.hypot(x - l.x, z - l.z) / l.r;
           const lakeH = -1.4 + 1.85 * smoothstep(0.7, 1.25, t);
@@ -368,6 +475,15 @@ export class World {
     this.town(-16, -44);
     this.towerSite();
     this.crashSite(60, -32);
+    // lockers worth a detour
+    const [shopX, shopZ] = this.loc(-42, 47, 0.1, 0, -7.5);
+    this.stashes.push(
+      { kind: 'weapon', weapon: 'carbine', tier: 1, x: 64, z: -37 },
+      { kind: 'weapon', weapon: 'shotgun', tier: 1, x: shopX, z: shopZ },
+      { kind: 'shells', x: shopX + 1.2, z: shopZ + 0.6 },
+      { kind: 'vest', x: -16, z: -44 },
+      { kind: 'grenade', x: 61, z: -36 },
+    );
     this.ribs(-44, 14, 0.5);
     this.pylons();
 
@@ -930,7 +1046,7 @@ export class World {
     this.occ.push({ x, z, r: 1.2 });
   }
 
-  private rockCluster(x: number, z: number) {
+  private rockCluster(x: number, z: number, col: number = C.rock) {
     const b = this.b;
     const rng = this.rng;
     const n = rng.int(1, 4);
@@ -938,20 +1054,20 @@ export class World {
       const rx = x + rng.range(-1.2, 1.2);
       const rz = z + rng.range(-1.2, 1.2);
       const r = rng.range(0.35, 1.25);
-      b.rock(rx, this.ground(rx, rz) + r * 0.25, rz, r, this.o(C.rock, MAT.ROCK, 0, 0.12), rng.range(0.8, 1.4), rng.range(0.5, 0.9), rng.range(0.8, 1.3), { y: rng.range(0, 6) });
+      b.rock(rx, this.ground(rx, rz) + r * 0.25, rz, r, this.o(col, MAT.ROCK, 0, 0.12), rng.range(0.8, 1.4), rng.range(0.5, 0.9), rng.range(0.8, 1.3), { y: rng.range(0, 6) });
       if (r > 0.5) this.colliders.addCircle(rx, rz, r * 0.8, r);
     }
     this.occ.push({ x, z, r: 1.6 });
   }
 
-  private scrub(x: number, z: number) {
+  private scrub(x: number, z: number, col: number = C.scrub) {
     const rng = this.rng;
     const n = rng.int(2, 5);
     for (let i = 0; i < n; i++) {
       const rx = x + rng.range(-0.7, 0.7);
       const rz = z + rng.range(-0.7, 0.7);
       const r = rng.range(0.25, 0.55);
-      this.b.rock(rx, this.ground(rx, rz) + r * 0.3, rz, r, this.o(C.scrub, MAT.SCRUB, 0, 0.18), 1, rng.range(0.6, 1.1), 1);
+      this.b.rock(rx, this.ground(rx, rz) + r * 0.3, rz, r, this.o(col, MAT.SCRUB, 0, 0.18), 1, rng.range(0.6, 1.1), 1);
     }
   }
 
@@ -1016,6 +1132,478 @@ export class World {
     }
   }
 
+
+  // ------------------------------------------------------------ the blackpine
+  private buildPineProps() {
+    const rng = this.rng;
+    this.occ.push({ x: this.spawn.x, z: this.spawn.z, r: 7 });
+    for (const r of this.relays) this.occ.push({ x: r.x, z: r.z, r: 4.5 });
+
+    this.camp();
+    this.arraySite();
+    this.sawmill(26, 36);
+    this.checkpoint(-25, -1);
+    this.lookout(66, -34);
+    this.cabins(-40, 52);
+
+    for (const r of this.relays) {
+      const y = this.heightAt(r.x, r.z);
+      this.b.box(r.x, y + 0.05, r.z, 2.6, 0.4, 2.6, this.o(C.conc[1], MAT.CONCRETE));
+      this.colliders.addCircle(r.x, r.z, 0.55, 3);
+    }
+
+    // cars that never made it down the county road
+    const total = this.roadCum[this.roadCum.length - 1] + this.roadLen[this.roadLen.length - 1];
+    for (let i = 0; i < 12; i++) {
+      const u = rng.range(14, total - 14);
+      const p = this.roadPoint(u);
+      const lat = rng.range(-3.2, 3.2);
+      const x = p.x - p.dz * lat;
+      const z = p.z + p.dx * lat;
+      if (!this.isFree(x, z, 2.4)) continue;
+      this.car(x, z, Math.atan2(-p.dz, p.dx) + rng.range(-0.4, 0.4));
+    }
+    for (let i = 0; i < 6; i++) {
+      const u = rng.range(10, total - 10);
+      const p = this.roadPoint(u);
+      const x = p.x - p.dz * 4.2;
+      const z = p.z + p.dx * 4.2;
+      if (this.isFree(x, z, 0.8)) this.roadSign(x, z, Math.atan2(-p.dz, p.dx));
+    }
+
+    // toxic runoff around the bogs
+    for (const l of this.lakes) {
+      const n = l.r > 7 ? 2 : 1;
+      for (let k = 0; k < n; k++) {
+        const a = rng.range(0, Math.PI * 2);
+        const d = l.r * rng.range(1.45, 1.9);
+        this.toxicBarrel(l.x + Math.cos(a) * d, l.z + Math.sin(a) * d);
+      }
+      this.lights.push({ pos: new Vector3(l.x, WATER_H + 1.2, l.z), color: [0.35, 0.95, 0.45], intensity: 0.5, radius: l.r * 1.7, kind: 'toxic', seed: rng.next() });
+      this.landmarks.push({ x: l.x, z: l.z, ch: '~', cls: 'lake' });
+      // foxfire: pale glowing caps on the wet ground
+      for (let k = 0; k < 4; k++) {
+        const a = rng.range(0, Math.PI * 2);
+        const d = l.r * rng.range(1.3, 2.2);
+        const x = l.x + Math.cos(a) * d;
+        const z = l.z + Math.sin(a) * d;
+        if (this.isFree(x, z, 0.4)) this.foxfire(x, z);
+      }
+    }
+
+    for (let i = 0; i < 26; i++) {
+      const f = this.findFree(1.6, 4);
+      if (f) this.rockCluster(f[0], f[1], C.granite);
+    }
+    for (let i = 0; i < 22; i++) {
+      const f = this.findFree(1.5, 3);
+      if (f) this.deadTree(f[0], f[1]);
+    }
+    for (let i = 0; i < 34; i++) {
+      const f = this.findFree(3, 3.5);
+      if (f) this.fallenLog(f[0], f[1]);
+    }
+    for (let i = 0; i < 46; i++) {
+      const f = this.findFree(0.8, 3);
+      if (f) this.stump(f[0], f[1]);
+    }
+    for (let i = 0; i < 8; i++) {
+      const f = this.findFree(1, 3);
+      if (f) this.bones(f[0], f[1]);
+    }
+    for (let i = 0; i < 14; i++) {
+      const f = this.findFree(0.8, 3.5);
+      if (f) this.debris(f[0], f[1]);
+    }
+
+    // the forest itself: thick where the noise says so, never on the road or in the clearings
+    let placed = 0;
+    for (let i = 0; i < 4200 && placed < 560; i++) {
+      const a = rng.range(0, Math.PI * 2);
+      const d = Math.sqrt(rng.next()) * (PLAY_R - 3);
+      const x = Math.cos(a) * d;
+      const z = Math.sin(a) * d;
+      const dens = fbm(x * 0.028 + 300, z * 0.028 + 120, 3);
+      if (rng.next() > smoothstep(0.3, 0.6, dens) * 0.92 + 0.08) continue;
+      if (!this.isFree(x, z, 1.1, 3.6)) continue;
+      this.conifer(x, z);
+      placed++;
+    }
+    // a wall of trees up the slopes beyond the edge
+    for (let i = 0; i < 220; i++) {
+      const a = rng.range(0, Math.PI * 2);
+      const d = rng.range(PLAY_R + 1, PLAY_R + 20);
+      this.conifer(Math.cos(a) * d, Math.sin(a) * d, rng.range(1, 1.35), false);
+    }
+    for (let i = 0; i < 26; i++) {
+      const f = this.findFree(0.4, 3);
+      if (f) this.foxfire(f[0], f[1]);
+    }
+    for (let i = 0; i < 170; i++) {
+      const f = this.findFree(0.6, 3.5);
+      if (f) this.scrub(f[0], f[1], 0x5e8a40);
+    }
+  }
+
+  private conifer(x: number, z: number, big = 1, solid = true) {
+    const b = this.b;
+    const rng = this.rng;
+    const y = this.ground(x, z);
+    const h = rng.range(5.5, 10.5) * big;
+    const charred = rng.chance(0.14);
+    const col = charred ? this.pick(C.char) : this.pick(C.pine);
+    b.cyl(x, y + h * 0.3 - 0.2, z, 0.1, 0.26, h * 0.6, 6, this.o(charred ? 0x3a302a : C.bark, MAT.WOOD));
+    const tiers = h > 8 ? 4 : 3;
+    const r0 = h * rng.range(0.22, 0.28);
+    for (let k = 0; k < tiers; k++) {
+      if (charred && k > 0 && rng.chance(0.45)) continue;
+      const t = k / tiers;
+      const r = r0 * (1 - t * 0.6);
+      const th = h * 0.4 * (1 - t * 0.2);
+      const cy = y + h * 0.26 + t * h * 0.56 + th / 2;
+      b.cone(x + rng.range(-0.1, 0.1), cy, z + rng.range(-0.1, 0.1), r, th, 7, this.o(col, MAT.PINE, 0, 0.16), { y: rng.range(0, 6) });
+    }
+    if (!solid) return;
+    this.colliders.addCircle(x, z, 0.35, h);
+    this.occ.push({ x, z, r: 1 });
+    this.trees.push({ x, z });
+  }
+
+  private stump(x: number, z: number) {
+    const y = this.ground(x, z);
+    const r = this.rng.range(0.28, 0.45);
+    const h = this.rng.range(0.35, 0.8);
+    this.b.cyl(x, y + h / 2 - 0.05, z, r, r * 1.15, h, 7, this.o(C.log, MAT.WOOD));
+    this.b.cyl(x, y + h, z, r * 0.95, r * 0.95, 0.04, 7, this.o(0xb08a5e, MAT.WOOD));
+    this.colliders.addCircle(x, z, r, h);
+    this.occ.push({ x, z, r: 0.8 });
+  }
+
+  private fallenLog(x: number, z: number) {
+    const rng = this.rng;
+    const rot = rng.range(0, Math.PI);
+    const L = rng.range(3, 6.5);
+    const [ax, az] = this.loc(x, z, rot, -L / 2, 0);
+    const [bx, bz] = this.loc(x, z, rot, L / 2, 0);
+    const t = rng.range(0.4, 0.6);
+    this.b.beam(new Vector3(ax, this.ground(ax, az) + t * 0.45, az), new Vector3(bx, this.ground(bx, bz) + t * 0.45, bz), t, this.o(this.pick([C.log, C.bark, 0x5a4a3a]), MAT.WOOD, 0, 0.12));
+    this.colliders.addBox(x, z, L / 2, t / 2, rot, t);
+    this.occ.push({ x, z, r: L / 2 + 0.5 });
+  }
+
+  private foxfire(x: number, z: number) {
+    const rng = this.rng;
+    const y = this.ground(x, z);
+    const n = rng.int(2, 5);
+    for (let i = 0; i < n; i++) {
+      const rx = x + rng.range(-0.5, 0.5);
+      const rz = z + rng.range(-0.5, 0.5);
+      const ry = this.ground(rx, rz);
+      const h = rng.range(0.08, 0.22);
+      this.b.cyl(rx, ry + h / 2, rz, 0.03, 0.03, h, 4, this.o(0xc8d8c0, MAT.BONE));
+      this.b.cyl(rx, ry + h + 0.03, rz, rng.range(0.05, 0.11), 0.12, 0.06, 6, this.o(0x8ad8ff, MAT.GLOW, 1.4, 0.2));
+    }
+    void y;
+  }
+
+  /** A complete little building with a door, a flat or pitched roof. */
+  private shack(cx: number, cz: number, w: number, d: number, h: number, rot: number, door: number, wall: number, mat: number, roof: number, pitched: boolean) {
+    const b = this.b;
+    const y0 = this.ground(cx, cz) - 0.15;
+    const t = 0.36;
+    b.box(cx, y0 + 0.15, cz, w + 0.3, 0.3, d + 0.3, this.o(0x5a5048, mat), { y: rot });
+    const sides: [number, number, number, number, number][] = [
+      [-w / 2, -d / 2, w / 2, -d / 2, 0],
+      [w / 2, -d / 2, w / 2, d / 2, Math.PI / 2],
+      [w / 2, d / 2, -w / 2, d / 2, 0],
+      [-w / 2, d / 2, -w / 2, -d / 2, Math.PI / 2],
+    ];
+    sides.forEach(([x0, z0, x1, z1, srot], si) => {
+      const L = Math.hypot(x1 - x0, z1 - z0);
+      const n = Math.max(3, Math.round(L / 1.3));
+      const segL = L / n;
+      for (let s = 0; s < n; s++) {
+        const k = (s + 0.5) / n;
+        const [wx, wz] = this.loc(cx, cz, rot, lerp(x0, x1, k), lerp(z0, z1, k));
+        const r = rot + srot;
+        if (si === door && s === Math.floor(n / 2)) {
+          // lintel over the doorway
+          b.box(wx, y0 + 0.3 + h - 0.35, wz, segL + 0.02, 0.7, t, this.o(wall, mat, 0, 0.1), { y: r });
+          continue;
+        }
+        const win = si !== door && s % 2 === 1 && L > 4;
+        if (win) {
+          b.box(wx, y0 + 0.3 + 0.45, wz, segL + 0.02, 0.9, t, this.o(wall, mat, 0, 0.1), { y: r });
+          b.box(wx, y0 + 0.3 + (1.7 + h) / 2, wz, segL + 0.02, h - 1.7, t, this.o(wall, mat, 0, 0.1), { y: r });
+        } else b.box(wx, y0 + 0.3 + h / 2, wz, segL + 0.02, h, t, this.o(wall, mat, 0, 0.1), { y: r });
+        this.colliders.addBox(wx, wz, segL / 2, t / 2 + 0.05, r, h);
+      }
+    });
+    if (pitched) {
+      for (const side of [-1, 1]) {
+        const [rx, rz] = this.loc(cx, cz, rot, 0, (side * d) / 4);
+        b.box(rx, y0 + 0.3 + h + d * 0.16, rz, w + 0.7, 0.16, d * 0.62, this.o(roof, MAT.RUST, 0, 0.12), { y: rot, x: side * 0.5 });
+      }
+    } else b.box(cx, y0 + 0.3 + h + 0.1, cz, w + 0.4, 0.2, d + 0.4, this.o(roof, mat, 0, 0.08), { y: rot });
+  }
+
+  private arraySite() {
+    const b = this.b;
+    const { x, z } = this.tower;
+    const y = this.ground(x, z);
+    const conc = this.o(C.conc[1], MAT.CONCRETE);
+    const steel = this.o(C.white, MAT.STEEL, 0, 0.06);
+    // pedestal and yoke
+    b.cyl(x, y + 1.6, z, 1.5, 2.1, 3.2, 10, conc);
+    b.cyl(x, y + 3.6, z, 1.1, 1.3, 0.8, 10, this.o(0x7a8088, MAT.STEEL));
+    this.colliders.addCircle(x, z, 2.1, 4);
+    // the dish: a parabolic lattice tilted toward the sky
+    const C0 = new Vector3(x, y + 9.5, z - 1.2);
+    const axis = new Vector3(0.32, 0.8, 0.5).normalize();
+    const u = new Vector3().crossVectors(axis, new Vector3(0, 1, 0)).normalize();
+    const v = new Vector3().crossVectors(u, axis).normalize();
+    const R = 8.5;
+    const f = 5.2;
+    const P = (r: number, a: number) =>
+      C0.clone()
+        .addScaledVector(u, Math.cos(a) * r)
+        .addScaledVector(v, Math.sin(a) * r)
+        .addScaledVector(axis, (r * r) / (4 * f));
+    for (const [la, lb] of [[-1.3, -0.6], [1.3, -0.6]]) {
+      b.beam(new Vector3(x + la, y + 3.8, z + lb), C0.clone().addScaledVector(u, la * 0.9), 0.32, this.o(0x8c9196, MAT.STEEL));
+    }
+    const ribs = 18;
+    const rings = 4;
+    for (let k = 0; k < ribs; k++) {
+      const a = (k / ribs) * Math.PI * 2;
+      for (let i = 0; i < rings; i++) b.beam(P((R * i) / rings, a), P((R * (i + 1)) / rings, a), 0.13, steel);
+    }
+    for (let i = 1; i <= rings; i++) {
+      const r = (R * i) / rings;
+      for (let k = 0; k < ribs; k++) b.beam(P(r, (k / ribs) * Math.PI * 2), P(r, ((k + 1) / ribs) * Math.PI * 2), i === rings ? 0.18 : 0.09, steel);
+    }
+    // feed horn on three struts
+    const focus = C0.clone().addScaledVector(axis, f);
+    for (let k = 0; k < 3; k++) b.beam(P(R, (k / 3) * Math.PI * 2 + 0.3), focus, 0.09, steel);
+    b.cyl(focus.x, focus.y, focus.z, 0.35, 0.55, 1.1, 8, this.o(0xb8442e, MAT.RUST));
+    // control hut, doorway facing away from the dish
+    this.shack(x, z + 7.5, 6.4, 4.6, 3, 0, 2, C.conc[0], MAT.CONCRETE, C.conc[3], false);
+    // floodlights
+    for (const [lx, lz] of [[-9, 4], [9, -6]]) {
+      const px = x + lx;
+      const pz = z + lz;
+      const py = this.ground(px, pz);
+      b.box(px, py + 2.6, pz, 0.18, 5.2, 0.18, this.o(C.steel, MAT.STEEL));
+      b.box(px, py + 5.3, pz, 0.7, 0.4, 0.4, this.o(0xfff0c0, MAT.GLOW, 1.6));
+      this.colliders.addCircle(px, pz, 0.2, 5);
+      this.lights.push({ pos: new Vector3(px, py + 5, pz), color: [0.9, 0.95, 1], intensity: 1.4, radius: 13, kind: 'lamp', seed: this.rng.next() });
+    }
+    // cable runs and a fence with gaps
+    for (let k = 0; k < 4; k++) {
+      const a = this.rng.range(0, Math.PI * 2);
+      const ex = x + Math.cos(a) * 12;
+      const ez = z + Math.sin(a) * 12;
+      b.beam(new Vector3(x, this.ground(x, z) + 0.05, z), new Vector3(ex, this.ground(ex, ez) + 0.05, ez), 0.08, this.o(0x2a2a2a, MAT.STEEL));
+    }
+    const FR = 16.5;
+    for (let i = 0; i < 40; i++) {
+      const a0 = (i / 40) * Math.PI * 2;
+      const a1 = ((i + 1) / 40) * Math.PI * 2;
+      const px = x + Math.cos(a0) * FR;
+      const pz = z + Math.sin(a0) * FR;
+      const py = this.ground(px, pz);
+      b.box(px, py + 1, pz, 0.12, 2, 0.12, this.o(C.steel, MAT.STEEL));
+      if (Math.abs(Math.sin(a0) - 1) < 0.2 || Math.abs(Math.cos(a0) - 1) < 0.12 || this.rng.chance(0.18)) continue;
+      const qx = x + Math.cos(a1) * FR;
+      const qz = z + Math.sin(a1) * FR;
+      const qy = this.ground(qx, qz);
+      for (const hh of [0.6, 1.3, 1.9]) b.beam(new Vector3(px, py + hh, pz), new Vector3(qx, qy + hh, qz), 0.05, this.o(0x9aa0a4, MAT.STEEL));
+      this.colliders.addBox((px + qx) / 2, (pz + qz) / 2, Math.hypot(qx - px, qz - pz) / 2, 0.1, -Math.atan2(qz - pz, qx - px), 2);
+    }
+    this.occ.push({ x, z, r: 18 });
+    this.landmarks.push({ x, z, ch: 'T', cls: 'tower' });
+  }
+
+  private sawmill(cx: number, cz: number) {
+    const b = this.b;
+    const rng = this.rng;
+    const rot = 0.25;
+    const y = this.ground(cx, cz);
+    // the open shed with its tin roof
+    for (const [lx, lz] of [[-5, -3.5], [5, -3.5], [-5, 3.5], [5, 3.5], [0, -3.5], [0, 3.5]]) {
+      const [px, pz] = this.loc(cx, cz, rot, lx, lz);
+      b.box(px, this.ground(px, pz) + 2.2, pz, 0.35, 4.4, 0.35, this.o(C.log, MAT.WOOD));
+      this.colliders.addCircle(px, pz, 0.3, 4.4);
+    }
+    b.box(cx, y + 4.6, cz, 11.6, 0.18, 8.4, this.o(0x8a6a4a, MAT.RUST, 0, 0.2), { y: rot, x: 0.08 });
+    // saw bench and blade
+    const [sx, sz] = this.loc(cx, cz, rot, -1, 0);
+    b.box(sx, y + 0.5, sz, 6.5, 1, 1.4, this.o(0x6e5a44, MAT.WOOD), { y: rot });
+    b.cyl(sx, y + 1.3, sz, 1.1, 1.1, 0.06, 18, this.o(0xc8ccd0, MAT.STEEL), { z: Math.PI / 2, y: rot + Math.PI / 2 });
+    this.colliders.addBox(sx, sz, 3.25, 0.7, rot, 1.2);
+    const [lx0, lz0] = this.loc(cx, cz, rot, 1.5, 0);
+    b.beam(new Vector3(lx0, y + 1.3, lz0), new Vector3(...this.loc3(cx, cz, rot, 4.5, 0, y + 1.3)), 0.55, this.o(C.log, MAT.WOOD));
+    // log piles
+    for (const [px, pz] of [[-9, 6], [-9, -5], [8, 7.5]]) {
+      const [ox, oz] = this.loc(cx, cz, rot, px, pz);
+      const oy = this.ground(ox, oz);
+      for (let row = 0; row < 3; row++) {
+        for (let k = 0; k < 4 - row; k++) {
+          const off = (k - (3 - row) / 2) * 0.62;
+          const [ax, az] = this.loc(ox, oz, rot, -2.6, off);
+          const [bx, bz] = this.loc(ox, oz, rot, 2.6, off);
+          b.beam(new Vector3(ax, oy + 0.3 + row * 0.52, az), new Vector3(bx, oy + 0.3 + row * 0.52, bz), 0.56, this.o(this.pick([C.log, C.bark, 0x8a6a48]), MAT.WOOD, 0, 0.1));
+        }
+      }
+      this.colliders.addBox(ox, oz, 2.7, 1.3, rot, 1.6);
+    }
+    // fuel tanks and the shed that holds the cans
+    for (const pz of [-1.2, 1.2]) {
+      const [tx, tz] = this.loc(cx, cz, rot, 9.5, pz - 3.5);
+      b.cyl(tx, this.ground(tx, tz) + 1.1, tz, 0.95, 0.95, 3.4, 12, this.o(0xa04030, MAT.RUST, 0, 0.12), { z: Math.PI / 2, y: rot });
+      this.colliders.addBox(tx, tz, 1.7, 0.95, rot, 2);
+    }
+    const [fx, fz] = this.loc(cx, cz, rot, 1, -9.5);
+    this.shack(fx, fz, 4.4, 3.4, 2.6, rot, 2, 0x7a5436, MAT.WOOD, 0x8a6a4a, true);
+    this.fireBarrel(...this.loc(cx, cz, rot, -3, 6.5));
+    this.stashes.push({ kind: 'molotov', x: fx, z: fz }, { kind: 'molotov', x: fx + 0.8, z: fz + 0.4 }, { kind: 'shells', x: cx, z: cz + 2 });
+    void rng;
+    this.occ.push({ x: cx, z: cz, r: 14 });
+    this.landmarks.push({ x: cx, z: cz, ch: 'M', cls: 'poi' });
+  }
+
+  private loc3(cx: number, cz: number, rot: number, lx: number, lz: number, y: number): [number, number, number] {
+    const [x, z] = this.loc(cx, cz, rot, lx, lz);
+    return [x, y, z];
+  }
+
+  private checkpoint(cx: number, cz: number) {
+    const b = this.b;
+    // the road runs through here; the gate goes across it
+    const ri = this.roadInfo(cx, cz);
+    const p = this.roadPoint(ri.u);
+    const rot = Math.atan2(-p.dz, p.dx);
+    const y = this.ground(cx, cz);
+    // sandbag walls either side of the road
+    for (const side of [-1, 1]) {
+      for (let k = -3; k <= 3; k++) {
+        for (let row = 0; row < 3; row++) {
+          const [sx, sz] = this.loc(cx, cz, rot, k * 0.75 + (row % 2) * 0.3, side * 5.5);
+          b.box(sx, this.ground(sx, sz) + 0.22 + row * 0.38, sz, 0.72, 0.36, 0.5, this.o(C.khaki, MAT.CONCRETE, 0, 0.12), { y: rot });
+        }
+      }
+      const [wx, wz] = this.loc(cx, cz, rot, 0, side * 5.5);
+      this.colliders.addBox(wx, wz, 2.7, 0.3, rot, 1.1);
+    }
+    // the boom gate
+    const [gx, gz] = this.loc(cx, cz, rot, 0, -3.8);
+    b.box(gx, y + 0.7, gz, 0.4, 1.4, 0.4, this.o(C.steel, MAT.STEEL), { y: rot });
+    this.colliders.addCircle(gx, gz, 0.3, 1.4);
+    for (let k = 0; k < 6; k++) {
+      const [ax, az] = this.loc(cx, cz, rot, 0, -3.8 + k * 1.2);
+      const [bx, bz] = this.loc(cx, cz, rot, 0, -3.8 + (k + 1) * 1.2);
+      b.beam(new Vector3(ax, y + 1.25, az), new Vector3(bx, y + 1.25 + (k === 5 ? 0.1 : 0), bz), 0.16, this.o(k % 2 ? 0xd8d0c0 : 0xb03a2a, MAT.RUST));
+    }
+    // guard tent, truck and the locker
+    const [tx, tz] = this.loc(cx, cz, rot, -6, 8.5);
+    b.cone(tx, this.ground(tx, tz) + 1.1, tz, 2.2, 2.2, 4, this.o(C.olive, MAT.WOOD), { y: rot + Math.PI / 4 });
+    this.colliders.addCircle(tx, tz, 1.6, 2);
+    const [kx, kz] = this.loc(cx, cz, rot, -2.5, 8.2);
+    b.box(kx, this.ground(kx, kz) + 0.95, kz, 1.2, 1.9, 0.6, this.o(0x50604a, MAT.STEEL), { y: rot });
+    this.colliders.addBox(kx, kz, 0.6, 0.3, rot, 1.9);
+    const [vx, vz] = this.loc(cx, cz, rot, 6, -9);
+    const vy = this.ground(vx, vz);
+    b.box(vx, vy + 1.1, vz, 5.4, 1.4, 2.2, this.o(C.olive, MAT.RUST, 0, 0.12), { y: rot });
+    const [cbx, cbz] = this.loc(vx, vz, rot, 3.4, 0);
+    b.box(cbx, vy + 1.3, cbz, 1.8, 1.8, 2.1, this.o(C.olive, MAT.RUST, 0, 0.1), { y: rot });
+    for (const [wlx, wlz] of [[-1.8, 1.1], [1.6, 1.1], [3.4, 1.1], [-1.8, -1.1], [1.6, -1.1], [3.4, -1.1]]) {
+      const [wx, wz] = this.loc(vx, vz, rot, wlx, wlz);
+      b.cyl(wx, vy + 0.45, wz, 0.45, 0.45, 0.3, 8, this.o(0x2a2826, MAT.STEEL), { x: Math.PI / 2, y: rot });
+    }
+    this.colliders.addBox(vx + (cbx - vx) / 2, vz + (cbz - vz) / 2, 3.6, 1.15, rot, 2.2);
+    this.fireBarrel(...this.loc(cx, cz, rot, 3, 8));
+    const [lx, lz] = this.loc(cx, cz, rot, -2.5, 7);
+    this.stashes.push(
+      { kind: 'weapon', weapon: 'lancer', tier: 1, x: lx, z: lz },
+      { kind: 'grenade', x: lx + 1, z: lz },
+      { kind: 'grenade', x: lx - 1, z: lz },
+      { kind: 'plate', x: tx, z: tz - 2.4 },
+      { kind: 'milAmmo', x: lx, z: lz - 1.4 },
+    );
+    this.occ.push({ x: cx, z: cz, r: 11 });
+    this.landmarks.push({ x: cx, z: cz, ch: 'K', cls: 'poi' });
+  }
+
+  private lookout(cx: number, cz: number) {
+    const b = this.b;
+    const y = this.ground(cx, cz);
+    const H = 9;
+    const wood = this.o(C.log, MAT.WOOD);
+    const legs = [[-1.6, -1.6], [1.6, -1.6], [1.6, 1.6], [-1.6, 1.6]];
+    for (const [lx, lz] of legs) {
+      b.beam(new Vector3(cx + lx * 1.3, y - 0.2, cz + lz * 1.3), new Vector3(cx + lx, y + H, cz + lz), 0.28, wood);
+      this.colliders.addCircle(cx + lx * 1.3, cz + lz * 1.3, 0.3, H);
+    }
+    for (let hh = 1; hh < H; hh += 2.6) {
+      for (let k = 0; k < 4; k++) {
+        const [ax, az] = legs[k];
+        const [bx, bz] = legs[(k + 1) % 4];
+        const s0 = lerp(1.3, 1, hh / H);
+        const s1 = lerp(1.3, 1, (hh + 2.6) / H);
+        b.beam(new Vector3(cx + ax * s0, y + hh, cz + az * s0), new Vector3(cx + bx * s1, y + Math.min(H, hh + 2.6), cz + bz * s1), 0.1, wood);
+      }
+    }
+    b.box(cx, y + H + 0.1, cz, 4.4, 0.25, 4.4, wood);
+    b.box(cx, y + H + 1.4, cz, 3.4, 2.4, 3.4, this.o(0x8a6a48, MAT.WOOD, 0, 0.1));
+    b.cone(cx, y + H + 3.3, cz, 3.2, 1.5, 4, this.o(0x6a3a2a, MAT.RUST), { y: Math.PI / 4 });
+    b.box(cx, y + H + 1.8, cz, 3.5, 0.6, 3.5, this.o(0xffd89a, MAT.GLOW, 0.5));
+    // stairs
+    for (let k = 0; k < 8; k++) {
+      const t0 = k / 8;
+      const t1 = (k + 1) / 8;
+      b.beam(new Vector3(cx + 2.8, y + t0 * H, cz - 2.6 + t0 * 5.2), new Vector3(cx + 2.8, y + t1 * H, cz - 2.6 + t1 * 5.2), 0.2, wood);
+    }
+    this.lights.push({ pos: new Vector3(cx, y + H + 1.6, cz), color: [1, 0.75, 0.4], intensity: 1.2, radius: 10, kind: 'lamp', seed: this.rng.next() });
+    this.stashes.push({ kind: 'rifleAmmo', x: cx, z: cz + 3.4 }, { kind: 'med', x: cx - 1, z: cz + 3.6 });
+    this.occ.push({ x: cx, z: cz, r: 8 });
+    this.landmarks.push({ x: cx, z: cz, ch: 'L', cls: 'poi' });
+  }
+
+  private cabins(cx: number, cz: number) {
+    const rng = this.rng;
+    const spots: [number, number][] = [];
+    for (let i = 0; i < 60 && spots.length < 5; i++) {
+      const a = rng.range(0, Math.PI * 2);
+      const d = rng.range(6, 13);
+      const x = cx + Math.cos(a) * d;
+      const z = cz + Math.sin(a) * d;
+      if (spots.some(([sx, sz]) => Math.hypot(sx - x, sz - z) < 8)) continue;
+      if (Math.hypot(x, z) > PLAY_R - 8) continue;
+      spots.push([x, z]);
+    }
+    spots.forEach(([x, z], i) => {
+      // doors face the fire pit in the middle
+      const face = Math.atan2(cx - x, cz - z);
+      this.shack(x, z, rng.range(4.2, 5.4), rng.range(3.6, 4.4), 2.5, face, 2, this.pick([0x7a5436, 0x6e4c33, 0x8a6040]), MAT.WOOD, this.pick([0x5a3a2a, 0x4a4a46, 0x6a4030]), true);
+      if (i === 0) {
+        const [px, pz] = this.loc(x, z, face, 0, 3.4);
+        this.stashes.push({ kind: 'weapon', weapon: 'shotgun', tier: 1, x: px, z: pz }, { kind: 'shells', x: px + 0.9, z: pz });
+      }
+    });
+    // the cold fire pit, lit again by whoever is still here
+    const y = this.ground(cx, cz);
+    for (let i = 0; i < 9; i++) {
+      const a = (i / 9) * Math.PI * 2;
+      this.b.rock(cx + Math.cos(a) * 0.9, y + 0.1, cz + Math.sin(a) * 0.9, 0.22, this.o(C.granite, MAT.ROCK), 1, 0.7, 1);
+    }
+    this.b.cone(cx, y + 0.5, cz, 0.35, 0.8, 5, this.o(C.fire, MAT.FIRE, 3));
+    this.colliders.addCircle(cx, cz, 0.9, 0.6);
+    this.lights.push({ pos: new Vector3(cx, y + 1.2, cz), color: [1, 0.55, 0.22], intensity: 2.2, radius: 12, kind: 'fire', seed: 0.7 });
+    this.stashes.push({ kind: 'beans', x: cx + 2, z: cz + 1 });
+    this.occ.push({ x: cx, z: cz, r: 15 });
+    this.landmarks.push({ x: cx, z: cz, ch: 'C', cls: 'poi' });
+  }
+
   // ---------------------------------------------------------------- minimap
   /** Pre-render a minimap oriented like the isometric screen. */
   private buildMap(right: Vector3, up: Vector3) {
@@ -1037,10 +1625,21 @@ export class World {
         const h = this.heightAt(x, z);
         if (h < WATER_H + 0.02) row += '~';
         else if (this.roadInfo(x, z).d < 2.4) row += '=';
-        else if (h > 4.5) row += '^';
+        else if (h > (this.level === 'pine' ? 5.5 : 4.5)) row += '^';
         else row += (Math.floor(x * 0.5) + Math.floor(z * 0.5)) % 3 === 0 ? '·' : ' ';
       }
       rows.push(row);
+    }
+    // the forest on the map
+    if (this.trees.length) {
+      const grid = rows.map((r) => [...r]);
+      for (const t of this.trees) {
+        const { i, j } = this.mapCell(t.x, t.z, right, up);
+        if (j < 0 || j >= H || i < 0 || i >= W) continue;
+        if (grid[j][i] === ' ' || grid[j][i] === '·') grid[j][i] = '"';
+      }
+      this.mapBase = grid.map((r) => r.join(''));
+      return;
     }
     this.mapBase = rows;
   }

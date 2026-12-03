@@ -32,6 +32,8 @@ const GLYPHS = [
   `#define G_DEG ${gi('°')}`,
   `#define G_PLUS ${gi('+')}`,
   `#define G_STAR ${gi('*')}`,
+  `#define G_HAT ${gi('^')}`,
+  `#define G_COLON_PINE ${gi(':')}`,
   arr('R_SAND', '..··.,:'),
   arr('R_CRACK', '..·:;'),
   arr('R_ASPH', '..:;=%'),
@@ -95,6 +97,8 @@ uniform float uNormEdge;
 uniform vec3 uShapeL[${SHAPE_N}];
 uniform vec3 uShapeR[${SHAPE_N}];
 uniform int uShapeIdx[${SHAPE_N}];
+uniform vec3 uDustCol;
+uniform float uGlint;
 
 ${MAT_GLSL}
 ${GLYPHS}
@@ -141,10 +145,10 @@ int styleGlyph(int m, float l, vec3 wp, vec3 nW, vec2 cellF, inout vec3 col) {
   if (m == M_SAND) {
     vec2 wperp = vec2(-uWind.y, uWind.x);
     float rip = sin(dot(wp.xz, wperp) * 2.3 + fbm(wp.xz * 0.22) * 7.0);
-    if (rip > 0.96 && h2 < smoothstep(0.03, 0.4, l) + 0.15) return G_TILDE;
+    if (uGlint > 0.5 && rip > 0.96 && h2 < smoothstep(0.03, 0.4, l) + 0.15) return G_TILDE;
     // glass shards and mica catching the light
     float gl = hash13(floor(wp * 5.3) + 11.7);
-    if (gl > 0.9965) {
+    if (gl > 1.0 - 0.0035 * uGlint) {
       float tw = 0.5 + 0.5 * sin(uTime * (2.0 + gl * 3.0) + h * 40.0);
       col = mix(col, vec3(0.95, 0.97, 1.0), 0.75) * (0.6 + 0.8 * tw) / max(luma(col), 0.25) * 0.5;
       return tw > 0.6 ? G_STAR : G_DOT;
@@ -202,6 +206,16 @@ int styleGlyph(int m, float l, vec3 wp, vec3 nW, vec2 cellF, inout vec3 col) {
     return sway > 0.3 ? G_SLASH : (sway < -0.3 ? G_BSLASH : G_BAR);
   }
   if (m == M_WOOD) return PICK(R_WOOD, l * 1.1);
+  if (m == M_PINE) {
+    // conifer boughs: left flanks lean one way, right flanks the other, so every tree reads as /\
+    if (l < 0.04) return h > 0.6 ? G_DOT : G_SPACE;
+    float sx = dot(nW, uCamRight);
+    if (nW.y > 0.82) return h > 0.5 ? G_HAT : G_STAR;
+    if (h > 0.94) return G_QUOTE;
+    if (sx < -0.18) return G_SLASH;
+    if (sx > 0.18) return G_BSLASH;
+    return l > 0.2 ? G_HAT : G_COLON_PINE;
+  }
   if (m == M_BONE) return PICK(R_BONE, l);
   if (m == M_FIRE) {
     float f = hash13(floor(wp * 5.0) + floor(uTime * 14.0) * 7.31);
@@ -493,7 +507,7 @@ void main() {
     float d = fbm(vec2(along * 0.12 - uTime * (0.8 + uStorm * 2.5), across * 0.25));
     float streak = vnoise(vec2(along * 0.6 - uTime * (6.0 + uStorm * 10.0), across * 3.5));
     float dust = smoothstep(0.62 - uStorm * 0.32, 0.95, d * 0.6 + streak * 0.55) * uStorm;
-    vec3 dcol = vec3(0.78, 0.56, 0.36) * (0.4 + 0.65 * d);
+    vec3 dcol = uDustCol * (0.4 + 0.65 * d);
     outC = mix(outC, dcol, clamp(dust * 0.9, 0.0, 1.0));
     if (dust > 0.35 && hash12(vec2(cell) + floor(uTime * 8.0)) > 0.45) {
       vec2 ws = screenDir(vec3(uWind.x, 0.0, uWind.y));

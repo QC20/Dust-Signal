@@ -293,4 +293,56 @@ export class Sfx {
     this.noise(0.5, 0.7, 'lowpass', 1300, 150, 0.8);
     this.tone(110, 0.4, 'sawtooth', 0.22, 50);
   }
+
+  // ------------------------------------------------------- new arms & gear
+  /** The Doorknocker: a deep wide blast, then the pump. */
+  shotgun() {
+    this.noise(0.34, 1.0, 'lowpass', 2600, 160, 0.7);
+    this.tone(85, 0.26, 'sine', 0.85, 30);
+    this.noise(0.07, 0.45, 'highpass', 2400, 1600, 0.6);
+    this.noise(0.06, 0.22, 'bandpass', 1800, 1200, 3, 0.32);
+    this.noise(0.06, 0.22, 'bandpass', 1400, 900, 3, 0.44);
+  }
+  /** The Lancer: a crisp, tight crack. */
+  lancerShot() {
+    this.noise(0.1, 0.7, 'lowpass', 6500, 900, 0.9);
+    this.tone(260, 0.07, 'square', 0.18, 110);
+    this.noise(0.03, 0.35, 'highpass', 4800, 3500, 0.7);
+  }
+  toss() {
+    this.noise(0.22, 0.2, 'bandpass', 500, 1600, 2);
+  }
+  bounce() {
+    this.tone(520 + Math.random() * 200, 0.05, 'triangle', 0.1, 380);
+  }
+  glass() {
+    for (let i = 0; i < 4; i++) this.tone(2600 + Math.random() * 1800, 0.08, 'triangle', 0.06, 1800, i * 0.025);
+    this.noise(0.12, 0.25, 'highpass', 3500, 5000, 1);
+  }
+  ignite() {
+    this.noise(0.8, 0.45, 'lowpass', 300, 1400, 0.8);
+    this.noise(0.6, 0.2, 'bandpass', 900, 400, 1.5, 0.05);
+  }
+  crackle() {
+    this.noise(0.03, 0.08 + Math.random() * 0.06, 'highpass', 2000 + Math.random() * 2000, 1500, 1);
+  }
+  armorOn() {
+    this.tone(320, 0.08, 'square', 0.1, 260);
+    this.noise(0.1, 0.25, 'bandpass', 1600, 900, 2, 0.04);
+    this.tone(220, 0.12, 'triangle', 0.12, 200, 0.1);
+  }
+  armorHit() {
+    this.tone(900 + Math.random() * 300, 0.09, 'triangle', 0.1, 600);
+    this.noise(0.06, 0.2, 'bandpass', 2400, 1400, 2);
+  }
+  medal() {
+    [523, 659, 784, 1046, 1318].forEach((f, i) => this.tone(f, 0.6, 'triangle', 0.12, f, i * 0.07));
+  }
+  buy() {
+    this.tone(700, 0.06, 'square', 0.08, 900);
+    this.tone(1050, 0.12, 'triangle', 0.12, 1400, 0.06);
+  }
+  deny() {
+    this.tone(220, 0.12, 'square', 0.1, 180);
+  }
 }

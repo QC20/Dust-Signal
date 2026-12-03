@@ -22,6 +22,7 @@ export const MAT = {
   ENEMY: 16,
   TOXIC: 17,
   CLOTH: 18,
+  PINE: 19,
 } as const;
 
 export const MAT_GLSL = Object.entries(MAT)
@@ -47,6 +48,15 @@ export function createGlobals() {
     uPlayer: { value: new Vector3() },
     uVision: { value: 30 },
     uStorm: { value: 0 },
+    /** terrain palette, so each level can have its own ground */
+    uGroundCol: { value: new Vector3(0.88, 0.66, 0.42) },
+    uCrackCol: { value: new Vector3(0.76, 0.72, 0.64) },
+    uRockCol: { value: new Vector3(0.58, 0.52, 0.47) },
+    /** 0..1: how much of the ground is undergrowth (drawn as scrub) */
+    uUnder: { value: 0 },
+    uUnderCol: { value: new Vector3(0.3, 0.36, 0.2) },
+    /** camera forward, for cutting away props between the camera and the player */
+    uViewDir: { value: new Vector3(0, -1, 0) },
   };
 }
 export type Globals = ReturnType<typeof createGlobals>;
@@ -62,6 +72,7 @@ uniform int uLCount;
 uniform vec3 uPlayer;
 uniform float uVision;
 uniform float uStorm;
+uniform vec3 uViewDir;
 uniform float uMirror;
 uniform float uWaterH;
 uniform float uDepthBias;
@@ -156,9 +167,20 @@ uniform float uEmitBoost;
 uniform vec3 uTint;
 uniform float uDissolve;
 uniform float uSelfLit;
+uniform float uCut;
 void main() {
   if (uMirror > 0.5 && vLPos.y < uWaterH - 0.05) discard;
   if (uDissolve > 0.0 && hash12(floor(gl_FragCoord.xy)) < uDissolve) discard;
+  // thin out tall props standing between the camera and the player, so you never lose yourself behind a tree
+  if (uCut > 0.0 && uMirror < 0.5 && vLPos.y > uPlayer.y + 0.7) {
+    vec3 d = vLPos - uPlayer;
+    float t = -dot(d, uViewDir);
+    if (t > 0.6) {
+      float r = length(d + uViewDir * t);
+      float k = (1.0 - smoothstep(1.5, 3.6, r)) * smoothstep(0.6, 2.0, t) * uCut;
+      if (hash12(floor(gl_FragCoord.xy)) < k * 0.82) discard;
+    }
+  }
   vec3 n = normalize(vNW);
   vec3 alb = vColor * uTint;
   vec3 c = shade(alb, n, vLPos) * visibility(vLPos) + vColor * uTint * vEmit * uEmitBoost;
@@ -170,7 +192,7 @@ void main() {
 }
 `;
 
-export function worldMaterial(G: Globals, opts: { emitBoost?: number; doubleSided?: boolean; selfLit?: number } = {}) {
+export function worldMaterial(G: Globals, opts: { emitBoost?: number; doubleSided?: boolean; selfLit?: number; cut?: number } = {}) {
   return new ShaderMaterial({
     glslVersion: GLSL3,
     vertexShader: WORLD_VERT,
@@ -183,6 +205,7 @@ export function worldMaterial(G: Globals, opts: { emitBoost?: number; doubleSide
       uTint: { value: new Vector3(1, 1, 1) },
       uDissolve: { value: 0 },
       uSelfLit: { value: opts.selfLit ?? 0 },
+      uCut: { value: opts.cut ?? 0 },
     },
   });
 }
@@ -209,6 +232,11 @@ in float vRoadV;
 in float vRoadU;
 in float vCrack;
 in float vRock;
+uniform vec3 uGroundCol;
+uniform vec3 uCrackCol;
+uniform vec3 uRockCol;
+uniform float uUnder;
+uniform vec3 uUnderCol;
 void main() {
   if (uMirror > 0.5 && vLPos.y < uWaterH - 0.05) discard;
   vec3 n = normalize(vNW);
@@ -216,9 +244,14 @@ void main() {
   float n1 = vnoise(xz * 0.31);
   float n2 = vnoise(xz * 1.7 + 7.0);
   float m = 1.0;
-  vec3 alb = vec3(0.88, 0.66, 0.42) * (0.8 + 0.32 * n1);
-  if (vCrack > 0.5 + (n1 - 0.5) * 0.4) { m = 2.0; alb = vec3(0.76, 0.72, 0.64) * (0.84 + 0.25 * n2); }
-  if (vRock > 0.5 + (n2 - 0.5) * 0.3 || n.y < 0.68) { m = 5.0; alb = vec3(0.58, 0.52, 0.47) * (0.75 + 0.4 * n2); }
+  vec3 alb = uGroundCol * (0.8 + 0.32 * n1);
+  if (uUnder > 0.0) {
+    // ferns and undergrowth in patches across the forest floor
+    float u = vnoise(xz * 0.17 + 31.0) * 0.7 + n2 * 0.3;
+    if (u > 1.0 - uUnder * 0.55) { m = 9.0; alb = uUnderCol * (0.75 + 0.5 * n2); }
+  }
+  if (vCrack > 0.5 + (n1 - 0.5) * 0.4) { m = 2.0; alb = uCrackCol * (0.84 + 0.25 * n2); }
+  if (vRock > 0.5 + (n2 - 0.5) * 0.3 || n.y < 0.68) { m = 5.0; alb = uRockCol * (0.75 + 0.4 * n2); }
   float av = abs(vRoadV);
   if (av < 3.3) {
     float ero = vnoise(xz * 0.45 + 3.0);

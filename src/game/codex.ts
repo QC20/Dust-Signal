@@ -15,11 +15,21 @@ import {
   SUPPLY_ORDER,
   PLACES,
   BALANCE,
+  THROWS,
+  THROW_ORDER,
+  TIERS,
+  AMMO_NAME,
   EnemyKind,
   PlaceDef,
   WeaponId,
+  ThrowId,
   PickupKind,
+  LevelId,
 } from './content';
+import { LEVELS } from './levels';
+
+const ARMS: (WeaponId | ThrowId)[] = [...WEAPON_ORDER, ...THROW_ORDER];
+const isThrow = (id: string): id is ThrowId => id in THROWS;
 import { buildCreature, poseCreature, CreatureModel, GAIT } from './creatures';
 import { mesh, o, pickupMesh, weaponModel } from './models';
 
@@ -44,6 +54,7 @@ export interface GuideHost {
   guideSeen(): Set<EnemyKind>;
   placeFocus(id: PlaceDef['id']): Vector3;
   renderPlace(place: PlaceDef, cam: IsoCamera): void;
+  guideLevel(): LevelId;
 }
 
 interface Subject {
@@ -182,12 +193,24 @@ export class FieldGuide {
   }
 
   private count(tab: GuideTab) {
-    return tab === 'creatures' ? ENEMY_ORDER.length : tab === 'arms' ? WEAPON_ORDER.length : tab === 'supplies' ? SUPPLY_ORDER.length : PLACES.length;
+    return tab === 'creatures' ? ENEMY_ORDER.length : tab === 'arms' ? ARMS.length : tab === 'supplies' ? SUPPLY_ORDER.length : this.places().length;
+  }
+
+  /** The places of the level you are in. */
+  private places() {
+    const lv = this.host.guideLevel();
+    return PLACES.filter((p) => p.level === lv);
   }
 
   // ----------------------------------------------------------------- DOM
   private refresh() {
-    for (const b of this.tabsEl.querySelectorAll<HTMLElement>('[data-tab]')) b.classList.toggle('on', b.dataset.tab === this.tab);
+    for (const b of this.tabsEl.querySelectorAll<HTMLElement>('[data-tab]')) {
+      b.classList.toggle('on', b.dataset.tab === this.tab);
+      if (b.dataset.tab === 'basin') b.textContent = this.host.guideLevel() === 'pine' ? 'THE BLACKPINE' : 'THE BASIN';
+    }
+    if (this.idx[this.tab] >= this.count(this.tab)) this.idx[this.tab] = 0;
+    const brand = this.el.querySelector('.g-brand span');
+    if (brand) brand.textContent = `· ${LEVELS[this.host.guideLevel()].name}`;
     const i = this.idx[this.tab];
     this.listEl.innerHTML = this.listHtml();
     this.textEl.innerHTML = this.textHtml();
@@ -197,7 +220,7 @@ export class FieldGuide {
     for (const s of this.subjects.values()) s.group.visible = false;
     this.cur = null;
     if (this.tab === 'creatures') this.cur = this.subject(`c:${ENEMY_ORDER[i]}`);
-    else if (this.tab === 'arms') this.cur = this.subject(`w:${WEAPON_ORDER[i]}`);
+    else if (this.tab === 'arms') this.cur = this.subject(`w:${ARMS[i]}`);
     else if (this.tab === 'supplies') this.cur = this.subject(`s:${SUPPLY_ORDER[i]}`);
     if (this.cur) this.cur.group.visible = true;
   }
@@ -214,11 +237,11 @@ export class FieldGuide {
           return row(i, ENEMIES[k].name, met ? `TAGGED ${kills[k] ?? 0}` : 'NOT YET MET', met ? '' : ' unseen');
         }).join('');
       case 'arms':
-        return WEAPON_ORDER.map((w, i) => row(i, WEAPONS[w].name, WEAPONS[w].kind)).join('');
+        return ARMS.map((w, i) => (isThrow(w) ? row(i, THROWS[w].name, THROWS[w].kind) : row(i, WEAPONS[w].name, WEAPONS[w].kind))).join('');
       case 'supplies':
         return SUPPLY_ORDER.map((k, i) => row(i, PICKUPS[k].name, PICKUPS[k].effect)).join('');
       default:
-        return PLACES.map((p, i) => row(i, p.name, p.tag)).join('');
+        return this.places().map((p, i) => row(i, p.name, p.tag)).join('');
     }
   }
 
@@ -249,10 +272,26 @@ export class FieldGuide {
         );
       }
       case 'arms': {
-        const w = WEAPONS[WEAPON_ORDER[i]];
+        const id = ARMS[i];
+        if (isThrow(id)) {
+          const t = THROWS[id];
+          const what = id === 'grenade' ? `BLAST ${t.dmg}<span class="sep">·</span><span>RADIUS</span> ${t.radius}m<span class="sep">·</span><span>FUSE</span> ${t.time}s` : `FIRE ${t.dmg}/s<span class="sep">·</span><span>RADIUS</span> ${t.radius}m<span class="sep">·</span><span>BURNS</span> ${t.time}s`;
+          return (
+            kick('ARMS') +
+            `<h2>${t.name}</h2><div class="g-epi">${esc(t.kind)}</div>` +
+            `<div class="g-line"><span>${what.split('<')[0].split(' ')[0]}</span> ${what.slice(what.indexOf(' ') + 1)}</div>` +
+            `<div class="g-line"><span>CARRY</span> ${t.max} (more with Deep Pockets)</div>` +
+            `<p class="g-lore">${esc(t.lore)}</p>` +
+            `<h3>HOW TO USE IT</h3><p>${esc(t.use)}</p>` +
+            `<h3>WHERE TO FIND IT</h3><p>${esc(t.find)}</p>` +
+            `<div class="g-meta">F OR RIGHT CLICK: HOLD TO AIM, LET GO TO THROW · X SWITCHES</div>`
+          );
+        }
+        const w = WEAPONS[id];
         const b = w.bars;
-        const rate = (1 / w.fireCd).toFixed(1);
-        const ammo = w.ammo ? `${w.ammo === 'rifle' ? 'RIFLE' : 'CARBINE'} ROUNDS · CARRY ${BALANCE.maxAmmo[w.ammo]}` : 'NONE · NEVER RUNS DRY';
+        const rate = ((1 / w.fireCd) * w.burst).toFixed(1);
+        const ammo = w.ammo ? `${AMMO_NAME[w.ammo]} ROUNDS · CARRY ${BALANCE.maxAmmo[w.ammo]}` : 'NONE · NEVER RUNS DRY';
+        const tiers = id === 'pipe' ? '' : `<h3>HOW WELL IT WAS MADE</h3><p>${TIERS.map((t) => `<b style="color:rgb(${t.col.map((c) => Math.round(c * 255)).join(',')})">${t.name}</b> ${esc(t.blurb)}`).join('<br>')}</p>`;
         return (
           kick('ARMS') +
           `<h2>${w.name}</h2><div class="g-epi">${esc(w.kind)}</div>` +
@@ -260,12 +299,13 @@ export class FieldGuide {
           `<span>DAMAGE</span>${pips(b.damage)}<span>RATE</span>${pips(b.rate)}` +
           `<span>REACH</span>${pips(b.reach)}<span>NOISE</span>${pips(b.noise)}` +
           `</div>` +
-          `<div class="g-line"><span>HIT</span> ${w.dmg[0]}-${w.dmg[1]}<span class="sep">·</span><span>RATE</span> ${rate}/s<span class="sep">·</span><span>SLOT</span> ${w.slot}</div>` +
+          `<div class="g-line"><span>HIT</span> ${w.dmg[0]}-${w.dmg[1]}${w.pellets > 1 ? ` ×${w.pellets}` : ''}<span class="sep">·</span><span>RATE</span> ${rate}/s<span class="sep">·</span><span>SLOT</span> ${w.slot}</div>` +
           `<div class="g-line"><span>AMMO</span> ${ammo}</div>` +
           `<p class="g-lore">${esc(w.lore)}</p>` +
           `<h3>HOW TO USE IT</h3><p>${esc(w.use)}</p>` +
           `<h3>WHERE TO FIND IT</h3><p>${esc(w.find)}</p>` +
-          `<div class="g-meta">Q CYCLES WEAPONS · 1 2 3 PICKS ONE</div>`
+          tiers +
+          `<div class="g-meta">Q CYCLES WEAPONS · 1-5 PICKS ONE</div>`
         );
       }
       case 'supplies': {
@@ -280,8 +320,8 @@ export class FieldGuide {
         );
       }
       default: {
-        const p = PLACES[i];
-        return kick('THE BASIN') + `<h2>${p.name}</h2><div class="g-epi">${esc(p.tag)}</div>` + `<p class="g-lore">${esc(p.lore)}</p>` + `<h3>WHAT TO KNOW</h3><p>${esc(p.notes)}</p>`;
+        const p = this.places()[i];
+        return kick(this.host.guideLevel() === 'pine' ? 'THE BLACKPINE' : 'THE BASIN') + `<h2>${p.name}</h2><div class="g-epi">${esc(p.tag)}</div>` + `<p class="g-lore">${esc(p.lore)}</p>` + `<h3>WHAT TO KNOW</h3><p>${esc(p.notes)}</p>`;
       }
     }
   }
@@ -320,7 +360,7 @@ export class FieldGuide {
       const size = ENEMIES[kind].size;
       s = { group, size, center: kind === 'kite' ? 1.0 : size * 0.48, spin: 0.45, creature: { kind, model } };
     } else if (kindTag === 'w') {
-      const w = weaponModel(G, id as WeaponId);
+      const w = weaponModel(G, id as WeaponId | ThrowId);
       w.scale.setScalar(2.4);
       w.position.y = 0.8;
       // tip it toward the viewer a little so the top of the stock and barrel catch the light
@@ -356,7 +396,7 @@ export class FieldGuide {
     const r = this.host.r;
     r.overlay.clear();
     if (this.tab === 'basin') {
-      const place = PLACES[this.idx.basin];
+      const place = this.places()[this.idx.basin];
       const focus = this.host.placeFocus(place.id);
       if (!this.placeFramed) {
         this.placeCam.focus.copy(this.host.cam.focus);
@@ -446,7 +486,7 @@ export class FieldGuide {
   render() {
     const H = this.host;
     if (this.tab === 'basin') {
-      H.renderPlace(PLACES[this.idx.basin], this.placeCam);
+      H.renderPlace(this.places()[this.idx.basin], this.placeCam);
       return;
     }
     const G = H.G;

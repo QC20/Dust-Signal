@@ -4,7 +4,8 @@ import type { IsoCamera } from '../engine/IsoCamera';
 import type { Overlay, RGB } from '../engine/overlay';
 import { worldMaterial, Globals } from '../engine/materials';
 import { clamp, lerp, smoothstep, angleDiff, RNG, TAU } from '../engine/math';
-import { ENEMIES, EnemyKind, EnemyDef, EnemyStats } from './content';
+import { ENEMIES, EnemyKind, EnemyDef, EnemyStats, LevelId } from './content';
+import type { DirectorMods } from './director';
 import { buildCreature, poseCreature, CreatureModel, GAIT } from './creatures';
 import { globMesh } from './models';
 import { World, PLAY_R } from './world';
@@ -60,6 +61,36 @@ export interface Enemy {
   hitOnce: boolean;
   /** seconds left to show the name tag */
   tag: number;
+  /** seconds left on fire */
+  burn: number;
+  burnAcc: number;
+  burnTag: string;
+  /** what hit it last: 'b' bullet, 'p' pipe, 'g7' grenade number 7, 'm3' molotov fire... */
+  lastHit: string;
+}
+
+export type DamageSrc = 'bullet' | 'melee' | 'blast' | 'fire';
+
+export interface ExplodeOpts {
+  tag?: string;
+  cause?: string;
+  /** scale the damage the player takes from this blast */
+  selfMul?: number;
+  /** scale the damage creatures take */
+  enemyMul?: number;
+  /** a gasbag's green burst; grenades are just fire and nails */
+  toxic?: boolean;
+}
+
+interface Fire {
+  x: number;
+  z: number;
+  r: number;
+  life: number;
+  max: number;
+  dps: number;
+  tag: string;
+  wild: boolean;
 }
 
 interface Shot {
@@ -99,6 +130,8 @@ export interface HordeHost {
   readonly time: number;
   readonly storm: number;
   readonly relaysOn: number;
+  readonly level: LevelId;
+  readonly mods: DirectorMods;
   isPlaying(): boolean;
   playerPos(): Vector3;
   playerVel(): Vector3;
@@ -116,6 +149,10 @@ export interface HordeHost {
   randomSpot(minD: number, maxD: number, from: Vector3): Vector3 | null;
   onKill(e: Enemy): void;
   onPuddle(): void;
+  /** the player is standing in fire */
+  burnPlayer(amount: number, cause: string): void;
+  /** a creature caught fire from something the player started */
+  onIgnite(e: Enemy): void;
 }
 
 type Proj = { x: number; y: number; z: number };
@@ -165,6 +202,7 @@ export class Horde {
   private shots: Shot[] = [];
   private puddles: Puddle[] = [];
   private blasts: Blast[] = [];
+  fires: Fire[] = [];
   private globPool: Mesh[] = [];
   private globMat: ShaderMaterial;
   private rng: RNG;
@@ -189,6 +227,7 @@ export class Horde {
     this.shots = [];
     this.puddles = [];
     this.blasts = [];
+    this.fires = [];
     this.spawnT = 0;
   }
 
@@ -211,8 +250,8 @@ export class Horde {
       from: new Vector3(),
       roamT: 0,
       facing: this.rng.range(0, TAU),
-      hp: s.hp,
-      maxHp: s.hp,
+      hp: s.hp * this.host.mods.enemyHp,
+      maxHp: s.hp * this.host.mods.enemyHp,
       aggro,
       alertT: aggro ? 0.8 : 0,
       hitT: 0,
@@ -244,6 +283,10 @@ export class Horde {
       stepSide: 1,
       hitOnce: false,
       tag: 0,
+      burn: 0,
+      burnAcc: 0,
+      burnTag: '',
+      lastHit: '',
     };
     model.root.position.copy(e.pos);
     model.root.rotation.y = e.facing;
@@ -292,7 +335,18 @@ export class Horde {
   private pick(): EnemyKind {
     const r = this.host.relaysOn;
     const st = this.host.storm;
-    const table: [EnemyKind, number][] = [
+    const table: [EnemyKind, number][] = this.host.level === 'pine' ? [
+      ['hound', 4],
+      ['husk', 3],
+      ['tick', 1.5],
+      ['kite', r >= 1 ? 1.2 : 0.8],
+      ['spitter', r >= 1 ? 0.9 : 0.4],
+      ['bloater', r >= 1 ? 0.9 : 0.4],
+      ['raider', r >= 1 ? 1.3 : 0.6],
+      ['lamprey', 0],
+      ['shade', this.count('shade') >= 4 ? 0 : (r >= 2 ? 1.2 : 0.4) + st * 2.4],
+      ['brute', this.count('brute') >= 2 ? 0 : r >= 3 ? 0.5 : r >= 2 ? 0.3 : 0],
+    ] : [
       ['hound', 4],
       ['husk', 3],
       ['tick', 2],
@@ -337,6 +391,26 @@ export class Horde {
     const at = (kind: EnemyKind, n: number, p: Vector3 | null, guard = false, spread = 2.5) => {
       if (p) this.spawnGroup(kind, p.x, p.z, n, false, guard, spread);
     };
+    const more = this.host.mods.population;
+    if (this.host.level === 'pine') {
+      for (let i = 0; i < Math.round(4 * more); i++) at('hound', this.rng.int(2, 3), far(36));
+      for (let i = 0; i < Math.round(6 * more); i++) at('husk', 1, far(30));
+      at('husk', 3, W.sites.cabins, true, 8);
+      for (let i = 0; i < 2; i++) at('tick', 4, far(30), false, 1.5);
+      at('kite', 3, W.sites.lookout, true, 4);
+      at('kite', 2, far(40));
+      for (const l of W.lakes) {
+        if (l.r < 7) continue;
+        const a = this.rng.range(0, TAU);
+        at('spitter', 1, new Vector3(l.x + Math.cos(a) * l.r * 1.6, 0, l.z + Math.sin(a) * l.r * 1.6), true, 0.5);
+      }
+      for (let i = 0; i < 2; i++) at('bloater', 1, far(35));
+      at('raider', 3, W.sites.checkpoint, true, 5);
+      at('raider', 2, W.sites.mill, true, 5);
+      at('brute', 1, W.sites.mill, true, 3);
+      at('shade', 1, far(45), true, 2);
+      return;
+    }
     for (let i = 0; i < 4; i++) at('hound', this.rng.int(2, 3), far(36));
     for (let i = 0; i < 6; i++) at('husk', 1, far(30));
     for (let i = 0; i < 2; i++) at('tick', 4, far(28), false, 1.5);
@@ -367,7 +441,7 @@ export class Horde {
     if (this.spawnT > 0) return;
     this.spawnT = 3.5;
     const H = this.host;
-    const target = Math.min(44, 18 + H.relaysOn * 3 + Math.floor(H.storm * 12));
+    const target = Math.min(48, (18 + H.relaysOn * 3 + Math.floor(H.storm * 12)) * H.mods.population);
     if (this.population() >= target) return;
     const kind = this.pick();
     const pt = this.spawnPoint(kind, 30, 44, H.playerPos());
@@ -377,7 +451,7 @@ export class Horde {
   /** A hunting party that already knows where you are. `budget` is in population units. */
   wave(budget: number, minD = 18, maxD = 26) {
     const pp = this.host.playerPos();
-    let left = budget;
+    let left = budget * this.host.mods.wave;
     for (let guard = 0; left > 0 && guard < 12; guard++) {
       const kind = this.pick();
       const pt = this.spawnPoint(kind, minD, maxD, pp);
@@ -452,12 +526,13 @@ export class Horde {
     return e.s.height * 0.55;
   }
 
-  damage(e: Enemy, dmg: number, dir: Vector3, src: 'bullet' | 'melee' | 'blast'): 'hit' | 'armor' | 'immune' | 'kill' | null {
+  damage(e: Enemy, dmg: number, dir: Vector3, src: DamageSrc, opts: { kb?: number; tag?: string } = {}): 'hit' | 'armor' | 'immune' | 'kill' | null {
     if (e.dead || e.doomed) return null;
     if (e.kind === 'lamprey' && e.alt < 0.5) return 'immune';
     const H = this.host;
+    e.lastHit = opts.tag ?? (src === 'melee' ? 'p' : src === 'bullet' ? 'b' : src === 'fire' ? e.burnTag : 'x');
     let armor = false;
-    if (e.kind === 'brute' && e.mode !== 4 && src !== 'blast') {
+    if (e.kind === 'brute' && e.mode !== 4 && src !== 'blast' && src !== 'fire') {
       if (dir.x * Math.sin(e.facing) + dir.z * Math.cos(e.facing) < -0.3) {
         dmg *= 0.3;
         armor = true;
@@ -466,7 +541,7 @@ export class Horde {
     e.hp -= dmg;
     e.flash = 0.12;
     e.hitT = 2;
-    const kb = KNOCK[e.kind] * (src === 'melee' ? 1.4 : 1) * (e.kind === 'brute' && e.mode === 2 ? 0 : 1);
+    const kb = src === 'fire' ? 0 : KNOCK[e.kind] * (src === 'melee' ? 1.4 : 1) * (opts.kb ?? 1) * (e.kind === 'brute' && e.mode === 2 ? 0 : 1);
     e.vel.addScaledVector(dir, kb);
     this.alert(e);
     if (e.kind === 'shade') {
@@ -482,7 +557,11 @@ export class Horde {
       e.charge = 0;
     }
     const at = e.pos.clone().setY(e.pos.y + this.midHeight(e));
-    if (armor) {
+    if (src === 'fire') {
+      H.burst(at, 2, "'^*", C.orange, 1.5, 2, 0.5, -1);
+      H.floatText(at.clone().setY(at.y + 0.9), `${Math.round(dmg)}`, C.orange);
+      if (Math.random() < 0.5) H.sfx.crackle();
+    } else if (armor) {
       H.burst(at, 5, "*+'", C.spark, 3, 2, 0.35, 4);
       H.floatText(at.clone().setY(at.y + 0.9), `${Math.round(dmg)}`, C.dim);
       H.sfx.clank();
@@ -521,17 +600,18 @@ export class Horde {
     H.onKill(e);
   }
 
-  explode(at: Vector3, r: number, dmg: number, rads: number, src: Enemy | null) {
+  explode(at: Vector3, r: number, dmg: number, rads: number, src: Enemy | null, opts: ExplodeOpts = {}) {
     const H = this.host;
     H.shake(1.4);
     H.sfx.boom();
     H.burst(at, 26, '*#%@&', [1, 0.62, 0.25], 7, 4, 0.9, 6);
-    H.burst(at, 16, 'oO°.', C.toxic, 4, 3, 1.2, 2);
+    if (opts.toxic !== false) H.burst(at, 16, 'oO°.', C.toxic, 4, 3, 1.2, 2);
+    else H.burst(at, 14, ".,'·", C.dim, 9, 3, 0.7, 6);
     H.scorch(at.x, at.z, 2.2);
     this.blasts.push({ pos: at.clone(), t: 0, r });
     const pp = H.playerPos();
     const pd = Math.hypot(pp.x - at.x, pp.z - at.z);
-    if (pd < r && H.playerAlive()) H.hurtPlayer(dmg * (1 - 0.65 * (pd / r)), at, src ? src.def.cause : 'A BLAST', rads * (1 - pd / r), 10);
+    if (pd < r && H.playerAlive()) H.hurtPlayer(dmg * (1 - 0.65 * (pd / r)) * (opts.selfMul ?? 1), at, opts.cause ?? (src ? src.def.cause : 'A BLAST'), rads * (1 - pd / r), 10);
     for (const o of this.enemies) {
       if (o === src || o.dead) continue;
       const od = Math.hypot(o.pos.x - at.x, o.pos.z - at.z);
@@ -539,8 +619,86 @@ export class Horde {
       const dir = this.tmp2.set(o.pos.x - at.x, 0, o.pos.z - at.z).normalize();
       // gasbags set each other off
       if (o.kind === 'bloater' && o.fuse <= 0) o.fuse = 0.25 + Math.random() * 0.25;
-      this.damage(o, dmg * 1.4 * (1 - 0.5 * (od / r)), dir, 'blast');
+      this.damage(o, dmg * (opts.enemyMul ?? 1.4) * (1 - 0.5 * (od / r)), dir, 'blast', { tag: opts.tag });
     }
+  }
+
+  // ------------------------------------------------------------------ fire
+  /** Set the ground alight. Returns false if it landed in water and fizzled. */
+  ignite(x: number, z: number, r: number, time: number, dps: number, tag: string, wild = false) {
+    const H = this.host;
+    if (H.world.isWater(x, z)) {
+      H.ripple(x, z, 1.4);
+      H.burst(new Vector3(x, H.world.heightAt(x, z) + 0.4, z), 10, '°o.', C.dim, 2, 3, 0.9, -1);
+      return false;
+    }
+    this.fires.push({ x, z, r, life: time, max: time, dps, tag, wild });
+    H.scorch(x, z, r * 0.7);
+    return true;
+  }
+
+  /** Is there fire at this point? */
+  fireAt(x: number, z: number) {
+    for (const f of this.fires) if (Math.hypot(x - f.x, z - f.z) < f.r * this.fireK(f)) return f;
+    return null;
+  }
+
+  private fireK(f: Fire) {
+    return Math.min(1, f.life / 1.4) * Math.min(1, (f.max - f.life) / 0.25 + 0.4);
+  }
+
+  private setAlight(e: Enemy, tag: string, secs: number) {
+    if (e.dead || e.doomed || !this.targetable(e)) return;
+    if (e.kind === 'kite' && e.alt > 2.2) return;
+    const fresh = e.burn <= 0;
+    e.burn = Math.max(e.burn, secs);
+    if (fresh || !e.burnTag) e.burnTag = tag;
+    if (e.kind === 'bloater' && e.fuse <= 0) e.fuse = 0.6;
+    this.alert(e);
+    if (fresh && /^m/.test(tag)) this.host.onIgnite(e);
+  }
+
+  private updateFires(dt: number) {
+    const H = this.host;
+    const pp = H.playerPos();
+    for (let i = this.fires.length - 1; i >= 0; i--) {
+      const f = this.fires[i];
+      f.life -= dt;
+      if (f.life <= 0) {
+        this.fires.splice(i, 1);
+        continue;
+      }
+      const R = f.r * this.fireK(f);
+      if (H.playerAlive() && Math.hypot(pp.x - f.x, pp.z - f.z) < R) H.burnPlayer(f.dps * dt * 0.55, f.wild ? 'THE FIRE' : /^m/.test(f.tag) ? 'YOUR OWN FIRE' : 'A FIRE');
+      for (const e of this.enemies) {
+        if (e.dead) continue;
+        if (Math.hypot(e.pos.x - f.x, e.pos.z - f.z) > R + e.s.radius * 0.5) continue;
+        this.setAlight(e, f.tag, 2.6);
+        e.burnAcc += f.dps * dt * 0.6;
+      }
+      if (Math.hypot(pp.x - f.x, pp.z - f.z) < 20 && Math.random() < dt * 4) H.sfx.crackle();
+    }
+  }
+
+  /** Burning creatures take damage over time and spread it to anything they brush past. */
+  private updateBurning(e: Enemy, dt: number) {
+    if (e.burn <= 0) return;
+    const H = this.host;
+    e.burn -= dt;
+    e.burnAcc += 8 * dt;
+    if (Math.random() < dt * 9) H.burst(e.pos.clone().setY(e.pos.y + this.midHeight(e) + 0.3), 1, "'^*\"", C.orange, 0.8, 2.2, 0.55, -1.5);
+    if (Math.random() < dt * 1.5) {
+      for (const o of this.enemies) {
+        if (o === e || o.dead || o.burn > 0) continue;
+        if (Math.hypot(o.pos.x - e.pos.x, o.pos.z - e.pos.z) < (e.s.radius + o.s.radius) * 1.5 + 0.4) this.setAlight(o, e.burnTag, 2);
+      }
+    }
+    if (e.burnAcc >= 6 || (e.burn <= 0 && e.burnAcc > 0.5)) {
+      const a = e.burnAcc;
+      e.burnAcc = 0;
+      this.damage(e, a, this.tmp2.set(0, 0, 0), 'fire', { tag: e.burnTag });
+    }
+    if (e.burn <= 0) e.burnAcc = 0;
   }
 
   private detonate(e: Enemy) {
@@ -695,7 +853,7 @@ export class Horde {
     const pp = H.playerPos();
     const alive = H.playerAlive();
     const canSee = alive && H.isPlaying();
-    const diff = 1 + H.relaysOn * 0.05 + H.storm * 0.12;
+    const diff = (1 + H.relaysOn * 0.05 + H.storm * 0.12) * H.mods.enemySpeed;
     const focus = H.cam.focus;
     for (let i = this.enemies.length - 1; i >= 0; i--) {
       const e = this.enemies[i];
@@ -723,6 +881,8 @@ export class Horde {
         e.charge = 0;
         e.burst = 0;
       }
+      this.updateBurning(e, dt);
+      if (e.dead) continue;
       const ox = e.pos.x;
       const oz = e.pos.z;
       this.behave(e, dt, dx / d, dz / d, d, diff, pp, alive);
@@ -760,6 +920,7 @@ export class Horde {
     }
     this.updateShots(dt);
     this.updatePuddles(dt);
+    this.updateFires(dt);
   }
 
   private applyMats(e: Enemy) {
@@ -1415,8 +1576,11 @@ export class Horde {
     for (const s of this.shots) if (s.kind === 'glob') push(s.pos.x, s.pos.y, s.pos.z, 4, [0.5, 1, 0.35], 1.4);
     for (const q of this.puddles) push(q.x, W.heightAt(q.x, q.z) + 0.6, q.z, q.r * 2, [0.45, 1, 0.3], 0.7 * Math.min(1, q.life / 1.2));
     for (const b of this.blasts) push(b.pos.x, b.pos.y + 1, b.pos.z, 12, [1, 0.6, 0.25], 3.5 * (1 - b.t / 0.5));
+    const t = this.host.time;
+    for (const f of this.fires) push(f.x, W.heightAt(f.x, f.z) + 1, f.z, f.r * 3.4, [1, 0.55, 0.2], (1.5 + 0.5 * Math.sin(t * 13 + f.x)) * this.fireK(f));
     for (const e of this.enemies) {
       if (e.dead) continue;
+      if (e.burn > 0) push(e.pos.x, e.pos.y + 1.2, e.pos.z, 4, [1, 0.55, 0.2], 1.1 + 0.4 * Math.sin(t * 17 + e.seed * 9));
       if (e.kind === 'spitter' && e.charge > 0.1) push(e.pos.x, e.pos.y + 0.8, e.pos.z, 3.5, [0.5, 1, 0.3], e.charge * 1.4);
       if (e.kind === 'bloater' && e.fuse > 0) push(e.pos.x, e.pos.y + 1.2, e.pos.z, 4, [0.9, 1, 0.3], 1.2 + Math.sin(this.host.time * 20));
     }
@@ -1432,6 +1596,32 @@ export class Horde {
     const up = H.cam.up;
     const blink = Math.floor(t * 6) % 2 === 0;
 
+    for (const f of this.fires) {
+      const k = this.fireK(f);
+      const R = f.r * k;
+      const n = Math.round(8 + R * R * 3.2);
+      const step = Math.floor(t * 12);
+      for (let i = 0; i < n; i++) {
+        const a = i * 2.39996 + f.x;
+        const rr = R * Math.sqrt((i + 0.5) / n);
+        const x = f.x + Math.cos(a) * rr;
+        const z = f.z + Math.sin(a) * rr;
+        const hh = Math.abs(Math.sin(i * 12.9898 + step * 7.1 + f.z) * 43758.5453) % 1;
+        const pr = at(tmp.set(x, W.heightAt(x, z) + 0.1 + hh * 0.9 * (1 - rr / Math.max(R, 0.01)), z));
+        const ch = hh > 0.8 ? '^' : hh > 0.55 ? '*' : hh > 0.3 ? "'" : '"';
+        const col: RGB = hh > 0.7 ? [1, 0.88, 0.45] : hh > 0.35 ? C.orange : [0.9, 0.32, 0.15];
+        ov.put(pr.x, pr.y, ch, col, k * (0.55 + 0.45 * hh));
+      }
+    }
+    for (const e of this.enemies) {
+      if (e.dead || e.burn <= 0) continue;
+      const top = e.kind === 'kite' ? e.alt + 0.5 : e.s.height;
+      for (let i = 0; i < 3; i++) {
+        const hh = Math.abs(Math.sin(i * 7.7 + Math.floor(t * 14) * 3.3 + e.seed * 50) * 43758.5453) % 1;
+        const pr = at(tmp.set(e.pos.x + (hh - 0.5) * 0.8, e.pos.y + top * (0.4 + hh * 0.7), e.pos.z + (0.5 - hh) * 0.5));
+        ov.put(pr.x, pr.y, hh > 0.5 ? '^' : '*', hh > 0.7 ? [1, 0.88, 0.45] : C.orange, 0.9);
+      }
+    }
     for (const q of this.puddles) {
       const k = Math.min(1, q.life / 1.2) * (q.gas ? 0.6 : 1);
       const n = Math.round(10 + q.r * 9);

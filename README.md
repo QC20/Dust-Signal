@@ -11,11 +11,55 @@ An isometric post-apocalyptic wasteland game where every pixel on screen is a te
 The ash came and the Ashfall Basin went quiet. Five radio relays on the dust band are dark. Reboot each one, reach Tower Nine and hold the transmitter until the whole basin hears it. You have nine minutes before the storm wall arrives.
 
 - Ten kinds of creature roam the basin, each with its own way of hunting you (see below). They come at you when you make noise, and they come in waves when a relay wakes up.
-- You carry a pipe and a scrap rifle. A semi-automatic Rattle carbine waits in the wreck of the Fallen Jet, and raiders drop theirs when they die. The rifle and the carbine use different rounds.
+- You carry a pipe and a scrap rifle. Three more guns turn up in the field (see below), plus pipe grenades and molotovs, and scrap vests and riot plate you wear.
 - The green lakes reflect the moon and the ruins around them. They are also radioactive. Radiation lowers your maximum health. Iodine and clean water bring it back down, and Rad-Shield pills slow it for a minute.
 - Rounds, medkits, food (beans, jerky, clean water), anti-radiation supplies and scrap lie around ruins and drop from kills. Walk over them to pick them up.
 - A cyan marker, a dotted trail on the ground and the compass always point to the next relay. If you wander for a while without getting closer, the game points the way again.
 - As the storm builds, visibility shrinks, the air fills with blown sand, and more enemies arrive.
+- The whole simulation runs at 90% of real time (`BALANCE.gameSpeed`), so fights are a little less twitchy. Menus, the radio and the field guide run at full speed.
+
+### Level 2: the Blackpine
+
+Sending the first signal from Tower Nine opens the ridge. The Blackpine is a dark conifer forest with granite outcrops and tannin bogs, a sawmill, the abandoned Checkpoint Kilo, a fire lookout and a row of cabins. Five repeaters feed the Kessel Array, a radio dish on a mountain shoulder. Instead of a storm wall a crown fire walks in from the east: in the last few minutes it throws spot fires ahead of itself, and they land near you. Better-made guns drop here.
+
+After a win in the basin the end screen offers to cross the ridge straight away, carrying your health, armour, guns and throwables with you. Once the Blackpine is open, `1` and `2` on the title screen pick the level.
+
+### Adaptive difficulty
+
+A director keeps the game hard but fair. It tracks two numbers:
+
+- **Rating**, saved between runs. Deaths push it down (more if you die early, and faster when you die several times in a row). Wins push it up (more when you win with time and health to spare).
+- **Heat**, for the current run. Losing health quickly cools it. Cruising at full health in a fight warms it slowly.
+
+Together they scale creature damage, health, speed, numbers and wave sizes, and when you are struggling, how often kills drop food and medkits. The HUD shows the current band under the region name (`EASING`, `STEADY`, `PRESSING`, `HUNTING`), and the radio says so when it shifts. A run started right after a death begins cooler.
+
+### Arms
+
+| Weapon | Slot | Notes |
+| --- | --- | --- |
+| Pipe | 1 | Melee, never runs dry. |
+| Scrap rifle | 2 | Slow, hard-hitting, rounds go through one body. Rifle rounds. |
+| Rattle carbine | 3 | Fast and loose, spread opens up while you hold the trigger. Carbine rounds. In the Fallen Jet, or off the first raider you kill. |
+| Doorknocker | 4 | Pump shotgun. Eight pellets in a cone that shove what they hit. Shells. Behind the counter at Last Stop Fuel and on a porch at the Blackpine cabins. |
+| Lancer AR | 5 | Three-round bursts, tight grouping, rounds go through. Military rounds. Checkpoint Kilo in the Blackpine, and sometimes a brute. |
+| Pipe grenade | throw | Bounces, rolls, goes off after 1.7 s. Ignores brute armour, sets off gasbags, and hurts you too. |
+| Molotov | throw | Bursts on impact. The ground burns for seven seconds and anything that walks through catches fire and spreads it. Fizzles in water. |
+
+Every gun comes in one of five grades: **rusted**, **patched**, **tuned**, **milspec** and **relic**. A better grade hits harder, fires faster and spreads less, and milspec and relic rounds go through one more body. The grade colours the gun's name on the HUD and the glowing strip on the gun in your hands. Walking over a better-made copy of a gun you carry swaps it in. A worse one is stripped for its rounds. Raiders, shades, lampreys and the odd husk drop guns, and every wreck brute drops one, rolled with extra luck.
+
+Most ammo drops turn into rounds for a gun you actually carry, leaning toward the one that is emptiest.
+
+**Armour.** Scrap vests (+35) and riot plate (+60) stack up to 100. Armour soaks 60% of each hit until it wears through. Fire goes straight past it. You can see it on the player: a vest, then shoulders and a helmet above 55.
+
+### Meta progression
+
+Scrap is banked when a run ends: all of it plus a bonus on a win, half of it on a death. Spend it at the **Outfitter** (`O` on the title or end screen):
+
+- **Workbench.** Nine perks with two or three levels each: more health, starting armour, starting rations, deeper pockets for throwables, a bandolier for more rounds, steadier hands, iron lungs, a field medic bonus to healing, and a scavenger bonus to drops and scrap.
+- **Kits.** Once you have found the carbine, the Doorknocker or the Lancer in the field, buy a kit to start every run with one. Kits can be left at home.
+- **Coats.** Five colourways for the player model, earned with commendations.
+- **Commendations.** Twelve one-time awards (send the first signal, make the array sing, win with three minutes to spare, kill three with one grenade, set 25 creatures on fire, carry all five guns, pick up a relic, wake a relay without firing a shot...). Each banks scrap, and some unlock a coat or the Blackpine.
+- **Record.** Runs, wins, deaths, kills, best times per level and the last twelve runs.
 
 ### The creatures
 
@@ -46,8 +90,11 @@ Press `J` (or the button on the title and pause screens) for the field guide. Ev
 | `Shift` | Run (uses stamina) |
 | `Space` / left click | Fire toward the cursor, or where you face (with aim assist). Swings the pipe when it is selected |
 | `Q` | Cycle weapons (the wheel over your head shows what is loaded) |
-| `1` `2` `3` | Pick the pipe, rifle or carbine |
-| `E` (hold) | Reboot a relay / transmit from Tower Nine |
+| `1` – `5` | Pick the pipe, rifle, carbine, Doorknocker or Lancer. On the title screen, pick the level |
+| `F` / right click (hold) | Aim a throw (an arc and a landing ring show where it goes), let go to throw |
+| `X` | Switch between grenades and molotovs |
+| `E` (hold) | Reboot a relay / transmit from Tower Nine or the Kessel Array |
+| `O` | Outfitter (title and end screens) |
 | `M` | Map |
 | `J` | Field guide |
 | `[` `]` | Glyph density (fine, normal, coarse, chunky) |
@@ -56,7 +103,7 @@ Press `J` (or the button on the title and pause screens) for the field guide. Ev
 | `G` | Toggle shape-matched glyphs |
 | `Esc` / `P` | Pause (`R` restarts) |
 
-On phones and tablets a virtual stick plus fire, interact, run and weapon-swap buttons appear, with `?` for the field guide.
+On phones and tablets a virtual stick plus fire, interact, run, weapon-swap and throw (`◉`, hold to aim) buttons appear, with `?` for the field guide.
 
 ## How the ASCII look works
 
@@ -121,14 +168,20 @@ Pushes to `main` build the game with [the Pages workflow](.github/workflows/depl
 
 ```text
 src/engine/          renderer, shaders, glyph atlas, iso camera, overlay grid, input, procedural audio
-src/game/content.ts  every creature, weapon, supply and place: stats, balance and lore
+src/game/content.ts  every creature, weapon, throwable, grade, supply and place: stats, balance and lore
+src/game/levels.ts   the two levels: names, radio script, hazard, supplies and colour palette
+src/game/director.ts adaptive difficulty
+src/game/profile.ts  meta progression saved in localStorage: scrap, perks, kits, coats, commendations
+src/game/outfitter.ts the Outfitter screen
 src/game/creatures.ts creature models and their animation
-src/game/enemies.ts  creature behavior, enemy projectiles, toxic puddles, explosions, spawning
+src/game/enemies.ts  creature behavior, enemy projectiles, toxic puddles, explosions, fire, spawning
 src/game/codex.ts    the field guide
 src/game/            world generation, collision, models, game loop and rules, HUD
 ```
 
-Ammunition, healing and spawn amounts live in `BALANCE` and the creature tables in `src/game/content.ts`.
+Ammunition, healing, armour, game speed and spawn amounts live in `BALANCE` and the creature tables in `src/game/content.ts`. The director's curves are in `src/game/director.ts`.
+
+Progress is saved in `localStorage` under `dust-signal-profile` (scrap, perks, unlocks) and `dust-signal-director` (difficulty rating). Clear them to start over.
 
 Everything, including sound, is generated at runtime. There are no image or audio assets.
 

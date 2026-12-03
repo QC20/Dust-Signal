@@ -15,9 +15,10 @@
       <div class="hud-tl">
         <div class="h-title">DUST SIGNAL</div>
         <div class="h-sub" id="h-region">ASHFALL BASIN · NIGHT</div>
+        <div class="h-threat steady" id="h-threat">STEADY</div>
       </div>
       <div class="hud-tc">
-        <div class="h-label">STORM WALL</div>
+        <div class="h-label" id="h-hazard">STORM WALL</div>
         <div class="h-storm" id="h-storm">09:00</div>
         <div class="h-stormbar" id="h-stormbar"></div>
         <div class="hud-tip" id="h-tip"></div>
@@ -32,7 +33,7 @@
       <pre class="hud-bl" id="h-vitals"></pre>
       <pre class="hud-br" id="h-weapon"></pre>
       <div class="hud-radio" id="h-radio"></div>
-      <div class="hud-keys" id="h-keys">WASD move · SHIFT run · CLICK fire · Q swap weapon · E hold to interact · M map · J field guide · ESC pause</div>
+      <div class="hud-keys" id="h-keys">WASD move · SHIFT run · CLICK fire · Q swap · F throw · E use · M map · J guide · ESC pause</div>
     </div>
 
     <div id="title" class="screen">
@@ -48,11 +49,16 @@
         <span><b>3</b> Do it before the storm wall arrives. The cyan marker always shows the way.</span>
       </div>
       <label class="t-call">CALLSIGN <input id="callsign" maxlength="12" spellcheck="false" autocomplete="off" /></label>
+      <div class="t-levels" id="t-levels"></div>
       <button class="t-start" id="start">[ PRESS ENTER TO DESCEND ]</button>
-      <button class="t-guide" id="t-guide-open">FIELD GUIDE · J</button>
+      <div class="t-row">
+        <button class="t-guide" id="t-guide-open">FIELD GUIDE · J</button>
+        <button class="t-guide" id="t-outfit-open">OUTFITTER · O</button>
+      </div>
       <div class="t-keys">
-        <span><b>WASD</b> move</span><span><b>SHIFT</b> run</span><span><b>SPACE / CLICK</b> fire</span><span><b>Q</b> swap weapon</span><span><b>1 2 3</b> pick weapon</span>
-        <span><b>E</b> hold to interact</span><span><b>M</b> map</span><span><b>J</b> field guide</span><span><b>[ ]</b> glyph size</span><span><b>WHEEL</b> zoom</span><span><b>N</b> sound</span>
+        <span><b>WASD</b> move</span><span><b>SHIFT</b> run</span><span><b>SPACE / CLICK</b> fire</span><span><b>Q</b> swap weapon</span><span><b>1-5</b> pick weapon</span>
+        <span><b>F / RIGHT CLICK</b> hold to aim, let go to throw</span><span><b>X</b> grenade / molotov</span>
+        <span><b>E</b> hold to interact</span><span><b>M</b> map</span><span><b>J</b> field guide</span><span><b>O</b> outfitter</span><span><b>[ ]</b> glyph size</span><span><b>WHEEL</b> zoom</span><span><b>N</b> sound</span>
       </div>
     </div>
 
@@ -64,7 +70,8 @@
           <span><b>WASD / ARROWS</b> move</span>
           <span><b>SHIFT</b> run (uses stamina)</span>
           <span><b>SPACE / LEFT CLICK</b> fire toward the cursor or where you face</span>
-          <span><b>Q</b> swap weapon · <b>1 2 3</b> pick pipe, rifle or carbine</span>
+          <span><b>Q</b> swap weapon · <b>1-5</b> pipe, rifle, carbine, shotgun, Lancer</span>
+          <span><b>F / RIGHT CLICK</b> hold to aim a throw, let go to throw · <b>X</b> grenade or molotov</span>
           <span><b>E</b> hold to reboot relays and transmit</span>
           <span><b>M</b> map · <b>J</b> field guide</span>
           <span><b>[ ]</b> glyph density: <i id="p-density">NORMAL</i></span>
@@ -95,7 +102,20 @@
       <div class="s-head" id="e-head">SIGNAL LOST</div>
       <div class="s-sub" id="e-sub"></div>
       <pre class="s-stats" id="e-stats"></pre>
-      <div class="s-hint">PRESS ENTER TO WALK THE BASIN AGAIN</div>
+      <div class="e-medals" id="e-medals"></div>
+      <div class="e-note" id="e-note"></div>
+      <div class="e-actions" id="e-actions"></div>
+    </div>
+
+    <div id="outfit" class="hidden">
+      <div class="o-top">
+        <div class="g-brand">OUTFITTER <span>· TOWER NINE STORES</span></div>
+        <div class="o-scrap" id="o-scrap"></div>
+        <button class="g-close" id="o-close">CLOSE · O</button>
+      </div>
+      <div class="g-tabs o-tabs" id="o-tabs"></div>
+      <div class="o-body" id="o-body"></div>
+      <div class="g-foot">← → SECTIONS · ↑ ↓ PICK · ENTER BUY / EQUIP · O / ESC CLOSE</div>
     </div>
 
     <pre id="map" class="hidden"></pre>
@@ -106,6 +126,7 @@
       <button class="tbtn use" id="t-use">E</button>
       <button class="tbtn run" id="t-run">»</button>
       <button class="tbtn swap" id="t-swap">⇄</button>
+      <button class="tbtn toss" id="t-toss">◉</button>
       <button class="tbtn small guide" id="t-guide">?</button>
       <button class="tbtn small map" id="t-map">M</button>
       <button class="tbtn small pause" id="t-pause">II</button>

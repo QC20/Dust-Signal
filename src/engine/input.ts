@@ -6,11 +6,13 @@ export class Input {
   mouseY = 0;
   mouseDown = false;
   mouseClicked = false;
+  /** right mouse button: aim and throw */
+  mouse2Down = false;
   mouseMovedAt = -1e9;
   mouseInside = false;
   wheel = 0;
   anyKey = false;
-  touch = { active: false, mx: 0, my: 0, fire: false, use: false, run: false };
+  touch = { active: false, mx: 0, my: 0, fire: false, use: false, run: false, toss: false };
   private now = 0;
 
   constructor(private canvas: HTMLCanvasElement) {
@@ -29,6 +31,7 @@ export class Input {
     window.addEventListener('blur', () => {
       this.down.clear();
       this.mouseDown = false;
+      this.mouse2Down = false;
     });
     canvas.addEventListener('pointermove', (e) => {
       if (e.pointerType === 'touch') return;
@@ -47,10 +50,12 @@ export class Input {
         this.mouseDown = true;
         this.mouseClicked = true;
       }
+      if (e.button === 2) this.mouse2Down = true;
       this.anyKey = true;
     });
     window.addEventListener('pointerup', (e) => {
       if (e.button === 0) this.mouseDown = false;
+      if (e.button === 2) this.mouse2Down = false;
     });
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
     canvas.addEventListener(

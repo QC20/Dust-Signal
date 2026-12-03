@@ -37,7 +37,6 @@ function setupTouch(input: Input, game: Game) {
   $('touch').classList.remove('hidden');
   document.body.classList.add('touch');
   $('start').textContent = '[ TAP TO DESCEND ]';
-  document.querySelector('#end .s-hint')!.textContent = 'TAP TO WALK THE BASIN AGAIN';
   input.touch.active = true;
   const stick = $('stick');
   const knob = $('knob');
@@ -72,7 +71,7 @@ function setupTouch(input: Input, game: Game) {
   stick.addEventListener('pointerup', endStick);
   stick.addEventListener('pointercancel', endStick);
 
-  const hold = (id: string, key: 'fire' | 'use' | 'run') => {
+  const hold = (id: string, key: 'fire' | 'use' | 'run' | 'toss') => {
     const el = $(id);
     const on = (e: PointerEvent) => {
       e.preventDefault();
@@ -92,6 +91,7 @@ function setupTouch(input: Input, game: Game) {
   hold('t-fire', 'fire');
   hold('t-use', 'use');
   hold('t-run', 'run');
+  hold('t-toss', 'toss');
   $('t-swap').addEventListener('pointerdown', (e) => {
     e.preventDefault();
     game.cycleWeapon();
@@ -142,8 +142,14 @@ async function boot() {
   $('start').addEventListener('click', () => game.start());
   $('t-guide-open').addEventListener('click', () => game.openGuide());
   $('p-guide-open').addEventListener('click', () => game.openGuide());
-  $('end').addEventListener('pointerdown', () => {
-    if (game.state === 'dead' || game.state === 'won') game.restart();
+  $('t-outfit-open').addEventListener('click', () => game.openOutfitter());
+  $('t-levels').addEventListener('click', (e) => {
+    const b = (e.target as HTMLElement).closest('[data-level]') as HTMLElement | null;
+    if (b) game.chooseLevel(b.dataset.level as Parameters<Game['chooseLevel']>[0]);
+  });
+  $('e-actions').addEventListener('click', (e) => {
+    const b = (e.target as HTMLElement).closest('[data-act]') as HTMLElement | null;
+    if (b) game.endAction(b.dataset.act as Parameters<Game['endAction']>[0]);
   });
   setupTouch(input, game);
 

@@ -1,4 +1,19 @@
-import { WEAPONS, WEAPON_ORDER, BALANCE, WeaponId, AmmoType } from './content';
+import { WEAPONS, WEAPON_ORDER, THROWS, THROW_ORDER, TIERS, WeaponId, AmmoType, ThrowId } from './content';
+
+export interface ArmsView {
+  cur: WeaponId;
+  owned: Record<WeaponId, boolean>;
+  tier: Record<WeaponId, number>;
+  ammo: Record<AmmoType, number>;
+  maxAmmo: Record<AmmoType, number>;
+  throws: Record<ThrowId, number>;
+  maxThrows: number;
+  throwSel: ThrowId;
+  scrap: number;
+  kills: number;
+  swapKey: string;
+  throwKey: string;
+}
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -33,6 +48,9 @@ export class Hud {
   private radioEl = $('h-radio');
   private tipEl = $('h-tip');
   private keys = $('h-keys');
+  private hazard = $('h-hazard');
+  private region = $('h-region');
+  private threat = $('h-threat');
   private cache = new Map<string, string>();
   private queue: RadioMsg[] = [];
   private cur: RadioMsg | null = null;
@@ -59,13 +77,15 @@ export class Hud {
     this.keys.classList.toggle('faded', faded);
   }
 
-  setVitals(hp: number, maxHp: number, rads: number, stamina: number, shield: number) {
-    const low = hp / 100 < 0.3;
-    const cap = Math.round(100 - maxHp);
-    const hpBar = bar(hp, 100, 18);
-    const capped = cap > 0 ? hpBar.slice(0, 18 - Math.round((cap / 100) * 18)) + 'x'.repeat(Math.round((cap / 100) * 18)) : hpBar;
+  setVitals(hp: number, maxHp: number, rads: number, stamina: number, shield: number, armor = 0, baseMax = 100, burning = false) {
+    const low = hp / baseMax < 0.3;
+    const cap = Math.max(0, baseMax - maxHp);
+    const hpBar = bar(hp, baseMax, 18);
+    const capN = Math.round((cap / baseMax) * 18);
+    const capped = capN > 0 ? hpBar.slice(0, 18 - capN) + 'x'.repeat(capN) : hpBar;
     let s =
-      `<span class="dim">HP  </span><span class="${low ? 'low' : 'hp'}">[${capped}] ${String(Math.ceil(hp)).padStart(3)}</span>\n` +
+      `<span class="dim">HP  </span><span class="${low || burning ? 'low' : 'hp'}">[${capped}] ${String(Math.ceil(hp)).padStart(3)}</span>${burning ? '<span class="low"> ^^</span>' : ''}\n` +
+      (armor > 0 ? `<span class="dim">ARM </span><span class="arm">[${bar(armor, 100, 18, '=', '·')}] ${String(Math.ceil(armor)).padStart(3)}</span>\n` : '') +
       `<span class="dim">RAD </span><span class="rad">[${bar(rads, 100, 18)}] ${String(Math.floor(rads)).padStart(3)}</span>\n` +
       `<span class="dim">STA </span><span class="sta">[${bar(stamina, 100, 18)}]</span>`;
     if (shield > 0) s += `\n<span class="shield">RAD-SHIELD ${String(Math.ceil(shield)).padStart(3)}s</span>`;
@@ -73,25 +93,49 @@ export class Hud {
   }
 
   /** Every weapon slot with its ammo; the selected one is highlighted. */
-  setArms(cur: WeaponId, owned: Record<WeaponId, boolean>, ammo: Record<AmmoType, number>, scrap: number, kills: number, swapKey: string) {
+  setArms(v: ArmsView) {
+    const rgb = (c: [number, number, number]) => `rgb(${c.map((x) => Math.round(Math.min(1, x) * 255)).join(',')})`;
     const rows = WEAPON_ORDER.map((id) => {
       const w = WEAPONS[id];
-      const sel = id === cur;
-      if (!owned[id]) {
-        const spare = w.ammo && ammo[w.ammo] > 0 ? `${ammo[w.ammo]} rds` : '';
-        return `<span class="lock">  ${w.slot} ${'NOT FOUND'.padEnd(15)}${spare.padStart(9)}</span>`;
+      const sel = id === v.cur;
+      if (!v.owned[id]) {
+        const spare = w.ammo && v.ammo[w.ammo] > 0 ? `${v.ammo[w.ammo]} rds` : '';
+        return `<span class="lock">  ${w.slot} ${'NOT FOUND'.padEnd(15)}${spare.padStart(10)}</span>`;
       }
-      const a = w.ammo ? ammo[w.ammo] : 0;
-      const amm = w.ammo ? `${String(a).padStart(3)} / ${BALANCE.maxAmmo[w.ammo]}` : 'MELEE';
-      const low = !!w.ammo && a <= (w.ammo === 'rifle' ? 6 : 15);
+      const a = w.ammo ? v.ammo[w.ammo] : 0;
+      const amm = w.ammo ? `${String(a).padStart(3)} / ${v.maxAmmo[w.ammo]}` : 'MELEE';
+      const low = !!w.ammo && a <= (w.ammo === 'rifle' || w.ammo === 'shells' ? 6 : 15);
       const ac = w.ammo && a === 0 ? 'empty' : sel ? (low ? 'low' : 'ammo') : low ? 'low' : 'dim';
-      return `<span class="${sel ? 'sel' : 'dim'}">${sel ? '▸' : ' '} ${w.slot} ${w.name.padEnd(15)}</span><span class="${ac}">${amm.padStart(9)}</span>`;
+      // the gun's name is tinted by how well it was made
+      const name = `<span style="color:${rgb(TIERS[v.tier[id]].col)}">${w.name.padEnd(15)}</span>`;
+      return `<span class="${sel ? 'sel' : 'dim'}">${sel ? '▸' : ' '} ${w.slot} ${name}</span><span class="${ac}">${amm.padStart(10)}</span>`;
     });
+    const T = TIERS[v.tier[v.cur]];
+    rows.push(`<span style="color:${rgb(T.col)}">${T.name}</span><span class="dim"> · ${T.blurb}</span>`);
+    const th = THROW_ORDER.map((id) => {
+      const n = v.throws[id];
+      const sel = id === v.throwSel;
+      return `<span class="${n === 0 ? 'lock' : sel ? 'sel' : 'dim'}">${sel ? '▸' : ' '}${THROWS[id].name} ×${n}</span>`;
+    }).join(' ');
     const s =
-      `<span class="dim">ARMS  </span><span class="key">${swapKey}</span><span class="dim"> SWAP</span>\n` +
+      `<span class="dim">ARMS  </span><span class="key">${v.swapKey}</span><span class="dim"> SWAP · </span><span class="key">${v.throwKey}</span><span class="dim"> THROW</span>\n` +
       rows.join('\n') +
-      `\n<span class="dim">SCRAP ${String(scrap).padStart(3, '0')} · KILLS ${String(kills).padStart(3, '0')}</span>`;
+      `\n${th}` +
+      `\n<span class="dim">SCRAP ${String(v.scrap).padStart(3, '0')} · KILLS ${String(v.kills).padStart(3, '0')}</span>`;
     this.set(this.weapon, 'w', s, true);
+  }
+
+  setRegion(name: string, hazard: string) {
+    this.set(this.region, 'rg', `${name} · NIGHT`);
+    this.set(this.hazard, 'hz', hazard);
+  }
+
+  /** How hard the director is pushing right now. */
+  setThreat(band: string) {
+    if (this.cache.get('th') === band) return;
+    this.cache.set('th', band);
+    this.threat.textContent = band;
+    this.threat.className = `h-threat ${band.toLowerCase()}`;
   }
 
   setObjective(label: string, count: string, pips: string, hint: string, angleDeg: number, meters: number) {

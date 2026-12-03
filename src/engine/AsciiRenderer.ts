@@ -87,6 +87,11 @@ export class AsciiRenderer {
   atlas!: Atlas;
   shapeAmt = 1;
   glowAmt = 1.1;
+  /** colour of the blowing storm streaks and of the haze over the screen */
+  dustCol = new Vector3(0.78, 0.56, 0.36);
+  hazeCol = new Vector3(0.5, 0.33, 0.19);
+  /** 1 draws wind ripples and glinting glass in the sand, 0 leaves them out */
+  glint = 1;
 
   private sceneRT!: WebGLRenderTarget;
   private reflRT!: WebGLRenderTarget;
@@ -139,6 +144,8 @@ export class AsciiRenderer {
       uShapeL: { value: shapeL },
       uShapeR: { value: shapeR },
       uShapeIdx: { value: shapeIdx },
+      uDustCol: { value: new Vector3(0.78, 0.56, 0.36) },
+      uGlint: { value: 1 },
     });
     this.brightMat = pass(BRIGHT_FRAG, { tCells: { value: null }, uGrid: { value: new Vector2() } });
     this.blurMat = pass(BLUR_FRAG, { tSrc: { value: null }, uDir: { value: new Vector2(1, 0) }, uSize: { value: new Vector2() } });
@@ -288,6 +295,8 @@ export class AsciiRenderer {
     u.uStorm.value = p.storm;
     (u.uWind.value as Vector2).copy(p.wind);
     u.uShapeAmt.value = this.shapeAmt;
+    (u.uDustCol.value as Vector3).copy(this.dustCol);
+    u.uGlint.value = this.glint;
     const rip = u.uRipples.value as Vector4[];
     for (let i = 0; i < RIPPLE_N; i++) rip[i].copy(p.ripples[i] ?? rip[i].set(0, 0, 0, 0));
     const dec = u.uDecals.value as Vector4[];
@@ -313,7 +322,7 @@ export class AsciiRenderer {
     g.uGlow.value = this.glowAmt;
     g.uHurt.value = p.hurt;
     g.uFade.value = p.fade;
-    (g.uHaze.value as Vector3).set(0.5, 0.33, 0.19).multiplyScalar(p.storm * p.storm * 0.17);
+    (g.uHaze.value as Vector3).copy(this.hazeCol).multiplyScalar(p.storm * p.storm * 0.17);
     this.quad.render(r, this.glyphMat, null);
   }
 
