@@ -15,7 +15,7 @@ import { ENEMIES, WEAPONS, WEAPON_ORDER, PICKUPS, BALANCE, EnemyKind, WeaponId, 
 import { Horde, Enemy, HordeHost } from './enemies';
 import { FieldGuide, GuideHost, GuideTab } from './codex';
 
-export type State = 'title' | 'playing' | 'paused' | 'dead' | 'won';
+export type State = 'title' | 'intro' | 'playing' | 'paused' | 'dead' | 'won';
 
 const STORM_TOTAL = 540;
 const UP = new Vector3(0, 1, 0);
@@ -116,6 +116,21 @@ const RELAY_LINES = [
   'That is all five. Come home to Tower Nine and hold the key until the whole basin hears it.',
 ];
 
+const TITLE_LORE = [
+  'Five relays. Nine minutes. One signal.',
+  'ASHFALL BASIN  ·  NIGHT  ·  STORM ETA 09:00',
+  'The ash came. The basin went quiet. Wake it.',
+  'What walks out of the dark does not negotiate.',
+  '- -- ---   NO SIGNAL ON THE DUST BAND   --- -- -',
+];
+
+const INTERCEPTS: { t: number; msg: string }[] = [
+  { t: 42, msg: 'found shelter at the old ribs… something below the sand keeps moving— —static—' },
+  { t: 95, msg: 'route 9 east, junction seven. if anyone reads this. the relays do not answer.' },
+  { t: 162, msg: 'three survivors at the fuel stop. we were leaving when the storm— —static— gone.' },
+  { t: 230, msg: 'do not drink the green water. do not stand in it. do not look at what lives in it.' },
+];
+
 const SCREEN_DIRS = ['up ahead', 'up and to the right', 'to the right', 'down and to the right', 'behind you, down', 'down and to the left', 'to the left', 'up and to the left'];
 
 export class Game implements HordeHost, GuideHost {
@@ -206,6 +221,7 @@ export class Game implements HordeHost, GuideHost {
   private endT = 0;
   private cause = '';
   private winPulse = 0;
+  private introT = 0;
   private lightCand: { x: number; y: number; z: number; r: number; c: RGB; i: number; d: number }[] = [];
   private tmp = new Vector3();
   private tmp2 = new Vector3();
@@ -359,12 +375,18 @@ export class Game implements HordeHost, GuideHost {
     }
     el?.blur();
     this.sfx.init();
-    if (this.state !== 'title') this.resetRun();
-    this.state = 'playing';
+    if (this.state !== 'title' && this.state !== 'intro') this.resetRun();
+    this.introT = 0;
+    this.state = 'intro';
     this.screen(null);
+    this.hud.show(false);
+    this.hud.clearRadio();
+  }
+
+  private beginPlay() {
+    this.state = 'playing';
     this.hud.show(true);
     this.hud.fadeKeys(false);
-    this.hud.clearRadio();
     this.help.trailT = 12;
     this.hud.radio('TOWER NINE', `…kzzt… anyone on the dust band? ${this.callsign}, is that you? Five relays went dark when the ash came. Wake them and I can throw one signal past the storm wall.`);
     this.hud.radio('TOWER NINE', `Nearest relay is on your compass. Hold ${this.k('E')} on the housing. The things out there love noise, so keep the rifle warm.`);
@@ -614,7 +636,7 @@ export class Game implements HordeHost, GuideHost {
       return;
     }
     if (inp.wheel) this.cam.zoom(inp.wheel * 0.08);
-    if (inp.wasPressed('KeyJ') && this.state !== 'dead' && this.state !== 'won') {
+    if (inp.wasPressed('KeyJ') && this.state !== 'dead' && this.state !== 'won' && this.state !== 'intro') {
       this.openGuide();
       inp.endFrame();
       return;
@@ -627,6 +649,19 @@ export class Game implements HordeHost, GuideHost {
         this.updatePickups(dt);
         this.updateParticles(dt);
         this.updateAmbient(dt);
+        break;
+      case 'intro':
+        this.introT += dt;
+        this.animatePlayer(dt);
+        this.updatePickups(dt);
+        this.updateParticles(dt);
+        this.updateAmbient(dt);
+        if (
+          this.introT > 4.5 ||
+          inp.wasPressed('Space', 'Enter', 'NumpadEnter', 'Escape', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight') ||
+          inp.touch.fire ||
+          inp.touch.run
+        ) this.beginPlay();
         break;
       case 'playing':
         if (inp.wasPressed('Escape', 'KeyP')) this.togglePause();
@@ -1297,9 +1332,30 @@ export class Game implements HordeHost, GuideHost {
     this.endT = 0;
     this.sfx.hum(0);
     this.sfx.win();
-    this.cam.addShake(1);
+    this.cam.addShake(1.5);
+    this.burst(this.world.towerTop.clone(), 24, '+*·°', COL.cyan, 6, 5, 2.2, 2);
+    this.burst(this.world.towerTop.clone(), 10, '!|/', COL.gold, 4, 3, 1.5, 1);
     this.hud.radio('TOWER NINE', 'SIGNAL SENT. Somewhere past the ash, a receiver just woke up.', true);
     for (const e of this.horde.enemies) e.aggro = false;
+  }
+
+  private getDeathnote(): string {
+    const c = this.cause.toLowerCase();
+    const n = this.callsign;
+    if (c === 'the storm wall') return `The wall caught ${n} in the open. That was always how this was going to end.`;
+    if (c === 'radiation') return `${n} went green. The lakes make you into something, eventually.`;
+    if (c === 'the green') return `The water looked still. It was not.`;
+    if (c.includes('hound')) return `Pack work. The rot hounds were patient, and ${n} ran out of room.`;
+    if (c.includes('husk')) return `Cornered. The husk had nowhere else to be, and all the time in the world.`;
+    if (c.includes('brute')) return `The brute came through the wall. ${n} was behind it.`;
+    if (c.includes('lamprey')) return `${n} did not check the sand. The sand was checking back.`;
+    if (c.includes('shade')) return `${n} never saw it coming. That is the shade's one rule.`;
+    if (c.includes('kite')) return `The kites were circling before ${n} even arrived.`;
+    if (c.includes('bloater') || c.includes('gasbag')) return `${n} was too close when it went.`;
+    if (c.includes('raider')) return `The raider had the angle. ${n} did not.`;
+    if (c.includes('spitter')) return `${n} stood in a green puddle two seconds too long.`;
+    if (c.includes('tick')) return `Small things, in large numbers. ${n} ran out of room to move.`;
+    return `${n} was taken by ${this.cause.toLowerCase()}. The basin keeps what it takes.`;
   }
 
   private showEnd() {
@@ -1310,8 +1366,8 @@ export class Game implements HordeHost, GuideHost {
     head.textContent = won ? 'SIGNAL SENT' : 'SIGNAL LOST';
     head.style.color = won ? 'var(--cyan)' : 'var(--red)';
     document.getElementById('e-sub')!.textContent = won
-      ? 'Somewhere past the ash a receiver crackles, and for the first time in years someone hears a voice.'
-      : `${this.callsign} was taken by ${this.cause.toLowerCase()}. The basin keeps what it takes.`;
+      ? `Somewhere past the ash a receiver crackles. For the first time in years, the basin speaks — and something answers.`
+      : this.getDeathnote();
     document.getElementById('e-stats')!.textContent = [
       `TIME     ${String(Math.floor(t / 60)).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`,
       `RELAYS   ${this.relaysOn} / 5`,
@@ -1497,8 +1553,15 @@ export class Game implements HordeHost, GuideHost {
 
   private updateRadioScript() {
     const left = STORM_TOTAL - this.playT;
+    const t = this.playT;
+
+    for (const ic of INTERCEPTS) {
+      if (t > ic.t && this.once(`ic${ic.t}`)) this.hud.radio('UNKNOWN SIGNAL', ic.msg);
+    }
+
     if (left < 240 && this.once('s240')) this.hud.radio('STORM WATCH', 'Storm wall is four minutes out. Visibility goes first, then your nerve.');
     if (left < 120 && this.once('s120')) this.hud.radio('STORM WATCH', 'Two minutes. If you are near cover, it will not help.');
+    if (left < 60 && this.once('s60')) this.hud.radio('STORM WATCH', 'One minute. What is left to do, do it fast.');
     if (left < 30 && this.once('s30')) this.hud.radio('STORM WATCH', 'Thirty seconds. Run.');
     if (left <= 0 && this.once('s0')) this.hud.radio('STORM WATCH', 'It is here. Every breath is dust now. Finish it.', true);
   }
@@ -1510,6 +1573,14 @@ export class Game implements HordeHost, GuideHost {
       const t = this.time * 0.06;
       target.copy(this.world.campfire).add(this.tmp2.set(Math.cos(t) * 4 - 1.5, 0, Math.sin(t) * 3 - 2));
       this.cam.update(dt, target, this.r.gridAspect, this.r.cols, this.r.rows, 1.2);
+      return;
+    }
+    if (this.state === 'intro') {
+      const orbitT = this.time * 0.06;
+      this.tmp2.copy(this.world.campfire).add(this.tmp3.set(Math.cos(orbitT) * 4 - 1.5, 0, Math.sin(orbitT) * 3 - 2));
+      const f = smoothstep(0.4, 3.8, this.introT);
+      target.lerpVectors(this.tmp2, this.p.pos, f);
+      this.cam.update(dt, target, this.r.gridAspect, this.r.cols, this.r.rows, lerp(1.2, 5, f));
       return;
     }
     const p = this.p;
@@ -1605,6 +1676,10 @@ export class Game implements HordeHost, GuideHost {
 
     if (this.state === 'title') {
       this.drawTitle();
+      return;
+    }
+    if (this.state === 'intro') {
+      this.drawIntro();
       return;
     }
 
@@ -1804,6 +1879,20 @@ export class Game implements HordeHost, GuideHost {
     const rows = this.r.rows;
     const top = Math.max(2, Math.floor(rows * 0.12));
     const t = this.time;
+
+    // Boot static: random noise chars fade out in the first 1.4s
+    if (t < 1.4) {
+      const noiseAmt = (1 - t / 1.4) ** 2;
+      for (let j = 0; j < rows; j++) {
+        for (let i = 0; i < cols; i++) {
+          if (Math.random() < noiseAmt * 0.08) {
+            const ch = ':;.,|-~'[Math.floor(Math.random() * 7)];
+            ov.put(i, j, ch, COL.dust, noiseAmt * 0.4 * Math.random());
+          }
+        }
+      }
+    }
+
     if (cols >= LOGO_WIDTH + 4) {
       const x0 = Math.floor((cols - LOGO_WIDTH) / 2);
       LOGO.forEach((line, j) => {
@@ -1819,9 +1908,52 @@ export class Game implements HordeHost, GuideHost {
         }
       });
       this.setLogoSpace(top + LOGO.length + 2);
+
+      // Cycling lore tagline below the logo, fades in after the logo has revealed
+      if (t > 2.0 && cols > 24) {
+        const cycleLen = 9;
+        const cycleT = t - 2.0;
+        const idx = Math.floor(cycleT / cycleLen) % TITLE_LORE.length;
+        const inCycle = cycleT % cycleLen;
+        let alpha = inCycle < 0.6 ? inCycle / 0.6 : inCycle > cycleLen - 0.8 ? (cycleLen - inCycle) / 0.8 : 1.0;
+        alpha *= Math.min(1, (t - 2.0) / 1.2); // first entry start fade
+        ov.textCenter(Math.floor(cols / 2), top + LOGO.length + 2, TITLE_LORE[idx], COL.dim, alpha * 0.85, true);
+      }
     } else {
       ov.textCenter(cols / 2, top, 'D U S T   S I G N A L', COL.gold);
       this.setLogoSpace(top + 2);
+    }
+  }
+
+  private drawIntro() {
+    const ov = this.r.overlay;
+    const cols = this.r.cols;
+    const rows = this.r.rows;
+    const t = this.introT;
+    const cx = Math.floor(cols / 2);
+    const startY = Math.floor(rows * 0.3);
+
+    const lines: [string, RGB, number][] = [
+      ['ASHFALL BASIN  ·  NIGHT', COL.dim, 0.2],
+      [`SIGNAL  ·  ${this.callsign}`, COL.white, 0.9],
+      ['REBOOT FIVE RELAYS  ·  TRANSMIT FROM TOWER NINE', COL.dim, 1.6],
+      ['STORM ARRIVAL  ·  09:00', COL.gold, 2.3],
+      ['· · ·', COL.cyan, 3.3],
+    ];
+
+    lines.forEach(([text, col, delay], i) => {
+      if (t < delay) return;
+      const age = t - delay;
+      const alpha = Math.min(1, age / 0.45);
+      const revealed = Math.min(text.length, Math.floor((age / 0.28) * text.length) + 1);
+      const pulse = i === 4 ? 0.5 + 0.5 * Math.sin(t * 4) : 1;
+      ov.textCenter(cx, startY + i * 2, text.substring(0, revealed), col, alpha * 0.92 * pulse, true);
+    });
+
+    // Scan line sweeps down during the first 3s
+    if (t < 3.0) {
+      const scanY = Math.round((t / 3.0) * (rows - 1));
+      for (let i = 0; i < cols; i++) ov.put(i, scanY, '-', COL.cyan, 0.12);
     }
   }
 

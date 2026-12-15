@@ -98,7 +98,7 @@ function setupTouch(input: Input, game: Game) {
   });
   $('t-guide').addEventListener('pointerdown', () => game.openGuide());
   $('t-map').addEventListener('pointerdown', () => (game.mapOpen = !game.mapOpen));
-  $('t-pause').addEventListener('pointerdown', () => (game.state === 'title' ? game.start() : game.togglePause()));
+  $('t-pause').addEventListener('pointerdown', () => (game.state === 'title' ? game.start() : game.state === 'intro' ? null : game.togglePause()));
 }
 
 async function boot() {

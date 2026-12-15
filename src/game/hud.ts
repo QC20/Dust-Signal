@@ -166,7 +166,8 @@ export class Hud {
     }
     const shown = m.text.slice(0, Math.floor(this.typed));
     const cursor = this.typed < m.text.length ? '▪' : '';
-    this.set(this.radioEl, 'r', `<span class="who">${m.who}</span>${escapeHtml(shown)}${cursor}`, true);
+    const whoMod = m.who === 'UNKNOWN SIGNAL' ? ' unk' : m.who === 'STORM WATCH' ? ' storm' : '';
+    this.set(this.radioEl, 'r', `<span class="who${whoMod}">${m.who}</span> ${escapeHtml(shown)}${cursor}`, true);
   }
 
   private updateTip(dt: number) {
